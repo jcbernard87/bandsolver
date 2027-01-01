@@ -132,7 +132,7 @@ The Fortran backend is probably slower because its C interface transposes the bl
 
 ## 6. Continuous integration
 
-`.github/workflows/ci.yml` runs the CMake tests, and on Unix the Python tests, for every push and pull request:
+`.github/workflows/ci.yml` runs the CMake tests and the Python tests (on Windows from a wheel built as for a release) for every pull request and every push to `main`:
 
 | Platform | Compilers |
 |---|---|
