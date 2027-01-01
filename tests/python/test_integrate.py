@@ -119,7 +119,7 @@ def test_non_finite_jacobian_is_named():
 def test_callback_shapes():
     with pytest.raises(ValueError, match="F has shape"):
         bs.integrate(lambda t, c, cd: res(t, c, cd).T, np.ones((3, 1)), [1.0], jacobian=jac)
-    with pytest.raises(ValueError, match="B has shape"):
+    with pytest.raises(ValueError, match="A has shape"):
         bs.integrate(res, np.ones((3, 1)), [1.0], jacobian=lambda *a: [b.T for b in jac(*a)])
     flat = bs.integrate(lambda t, c, cd: res(t, c, cd).ravel(), np.ones((3, 1)), [1.0],
                         jacobian=lambda *a: [b.ravel() for b in jac(*a)])
