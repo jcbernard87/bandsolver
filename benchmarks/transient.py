@@ -110,7 +110,7 @@ class Model:
         steps = int(round(T_END / dt))
         u = self.initial()
         c_prev = None
-        newton_iters = 0
+        newton_iters = jevals = fevals = 0
         for k in range(steps):
             c_n = u[:, 0].copy()
             if scheme == "BE" or c_prev is None:        # BDF2 starts with one BE step
@@ -123,7 +123,9 @@ class Model:
             r = bs.newton(fill, u, backend=backend, **nopts)
             u, c_prev = r.c, c_n
             newton_iters += r.iterations
-        return dict(y=u, steps=steps, fevals=newton_iters, jevals=newton_iters, newton_iters=newton_iters)
+            jevals += r.jacobian_evaluations
+            fevals += r.jacobian_evaluations + r.residual_evaluations   # fill evaluates both
+        return dict(y=u, steps=steps, fevals=fevals, jevals=jevals, newton_iters=newton_iters)
 
     # ---- bandsolver.integrate (adaptive / fixed BDF 1-2 with switchable Jacobian reuse) ----------
     def dae_residual(self, t, u, udot):

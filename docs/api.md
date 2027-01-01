@@ -97,7 +97,7 @@ A factorization costs 1–2× a one-shot solve; each re-solve is O(nj·n²).
 
 ## Jacobian reuse (modified Newton)
 
-The option is off by default.
+The option is off by default. The reused factorization always uses partial pivoting, so the legacy pivot mode is rejected with it.
 - **Fortran:** `newton_options%jacobian_reuse` (with `reuse_max_iter` and `reuse_contraction`). Override `band_problem%residual` to supply a residual-only evaluation.
 - **C++:** `NewtonOptions::jacobian_reuse` etc., plus an optional `ResidualFunction` argument to `newton()`.
 - **C:** fields appended to `bandsolver_newton_options`, and `bandsolver_f_newton_ex(..., residual, ...)`.
@@ -124,8 +124,11 @@ r = bs.integrate(residual, c0, t_out, *, jacobian=None, algebraic=None, cdot0=No
 - `jacobian_reuse=False` refactors at every Newton iteration.
 - If `jacobian` is omitted, the Jacobian is built by finite-difference colouring.
 - `algebraic` flags the entries (for example potentials) that are excluded from error control.
+- All options are checked before the first callback; an invalid one raises `ValueError` (C++: `invalid_argument`).
 
-**Errors:** an early stop raises `IntegrationError` with `.result`.
+**Failed steps:** with `adaptive=True`, a step is retried with a smaller step size when Newton does not converge or when the iteration matrix is singular or not finite. The run stops only when the step becomes too small.
+
+**Errors:** an early stop raises `IntegrationError` with `.result`; its message and status name the cause.
 
 In C++, the equivalent is `integrate(n, nj, residual, jacobian, t0, c0, cdot0, t_out, algebraic, IntegratorOptions)`, which returns an `IntegrationResult`.
 
@@ -191,7 +194,7 @@ bandsolver.BACKENDS == ("cpp", "fortran")
 - `NonFiniteError` signals NaN or Inf values.
 - `NotConvergedError` carries the last iterate in `.result`.
 - All three derive from `BandError`, which has `.status`.
-- Invalid arguments raise `ValueError`.
+- Invalid arguments raise `ValueError`. So does a callback array of the wrong shape: return either the documented shape or a flat array.
 - An exception raised inside `fill` propagates unchanged on both backends.
 
 **Performance notes.**

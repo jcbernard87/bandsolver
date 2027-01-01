@@ -26,7 +26,8 @@ struct NewtonOptions {
     bool require_convergence = true;
     // Jacobian reuse (modified Newton): factor once, keep solving with that factorization
     // while the updates contract (step_k <= reuse_contraction * step_{k-1}) and it has been
-    // used fewer than reuse_max_iter times; otherwise refresh. Off by default.
+    // used fewer than reuse_max_iter times; otherwise refresh. Off by default. The factorization
+    // always uses partial pivoting, so Pivot::legacy is rejected with it.
     bool jacobian_reuse = false;
     int reuse_max_iter = 5;
     double reuse_contraction = 0.5;
@@ -39,7 +40,7 @@ struct NewtonResult {
     int fail_node = -1;                  // 0-based, when status == singular
     std::vector<double> update_norm;     // scaled update norm per iteration
     std::vector<double> step_norm;       // max |dc| per iteration
-    std::vector<double> residual_norm;   // max |G| at the start of each iteration
+    std::vector<double> residual_norm;   // max |G| at the start of each iteration (NaN if not finite)
     std::exception_ptr callback_exception;
     long residual_evaluations = 0;       // residual-only callback calls (reuse) / newton_fd count
     int jacobian_evaluations = 0;        // fill calls (blocks + G)

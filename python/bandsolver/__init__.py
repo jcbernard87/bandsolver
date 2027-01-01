@@ -380,11 +380,13 @@ def newton(
     while the updates contract (``step_k <= reuse_contraction * step_{k-1}``) and it has been
     used fewer than ``reuse_max_iter`` times. An optional ``residual(c) -> F`` callback lets
     reuse iterations skip building the blocks. ``NewtonResult.factorizations`` and
-    ``jacobian_evaluations`` report the work done.
+    ``jacobian_evaluations`` report the work done. The reused factorization always uses partial
+    pivoting, so ``pivot="legacy"`` is rejected with it.
 
     ``fill(c)`` receives the current state (shape ``(nj, n)``, a copy) and returns
     ``(A, B, D, G)`` or ``(A, B, D, G, X, Y)`` where ``G = -F(c)`` is the negative
-    residual and ``A, B, D, X, Y`` are the Jacobian blocks. Convergence: after the
+    residual and ``A, B, D, X, Y`` are the Jacobian blocks. Each may be flat or have the shape
+    used by :func:`solve`; any other shape is rejected. Convergence: after the
     update, ``max |dc| / (atol + rtol |c|) <= 1``. ``max_iter=1`` with
     ``require_convergence=False`` reproduces the archival one-correction-per-step use.
 
@@ -403,16 +405,19 @@ def newton(
         raise ValueError("damping must be in (0, 1]")
     if rtol < 0 or atol < 0 or (rtol == 0 and atol == 0):
         raise ValueError("rtol and atol must be >= 0 and not both zero")
-    _check_reuse(reuse_max_iter, reuse_contraction)
+    _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction)
     r = _core.newton(n, nj, fill, c0, rtol, atol, damping, int(max_iter), _pivot_code(pivot),
                      bool(require_convergence), backend, _kernel_code(kernel), bool(jacobian_reuse),
                      int(reuse_max_iter), float(reuse_contraction), residual)
     return _newton_result(r, "newton")
 
 
-def _check_reuse(reuse_max_iter, reuse_contraction):
+def _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction):
     if int(reuse_max_iter) < 1 or not (reuse_contraction > 0):
         raise ValueError("reuse_max_iter must be >= 1 and reuse_contraction > 0")
+    if jacobian_reuse and pivot == "legacy":
+        raise ValueError("pivot='legacy' cannot be combined with jacobian_reuse: the reused factorization "
+                         "always uses partial pivoting")
 
 
 def _newton_result(r, what: str) -> NewtonResult:
@@ -504,7 +509,7 @@ def newton_fd(
         raise ValueError("damping must be in (0, 1]")
     if rtol < 0 or atol < 0 or (rtol == 0 and atol == 0):
         raise ValueError("rtol and atol must be >= 0 and not both zero")
-    _check_reuse(reuse_max_iter, reuse_contraction)
+    _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction)
     r = _core.newton_fd(n, nj, residual, c0, rtol, atol, damping, int(max_iter), _pivot_code(pivot),
                         bool(require_convergence), rel_step, typical, backend, _kernel_code(kernel),
                         bool(jacobian_reuse), int(reuse_max_iter), float(reuse_contraction))
