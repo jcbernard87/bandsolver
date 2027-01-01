@@ -49,12 +49,18 @@ jobs:
         run: cmake --build build
       - name: Fortran / C / C++ tests
         run: ctest --test-dir build --output-on-failure
-      - name: Python tests (Unix; Windows is covered by the wheel workflow)
+      - name: Python tests (Unix)
         if: runner.os != 'Windows'
         run: |
           if [ "$RUNNER_OS" = macOS ]; then export CC=clang CXX=clang++; fi
           python -m pip install . pytest nbformat nbclient ipykernel matplotlib
           python -m pytest -q
+      # One wheel, built, repaired and tested as for a release (pyproject.toml, tool.cibuildwheel)
+      - name: Python tests (Windows)
+        if: runner.os == 'Windows'
+        uses: pypa/cibuildwheel@v4.2.1
+        env:
+          CIBW_BUILD: cp313-win_amd64
       - name: Benchmark smoke test (tiny sizes; results are not kept)
         if: runner.os != 'Windows'
         run: |
