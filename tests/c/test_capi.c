@@ -50,6 +50,12 @@ static int fill_linear(int n, int nj, const double *c, double *A, double *B, dou
     return 0;
 }
 
+/* Residual callback that always fails, with the code -1. */
+static int failing_residual(int n, int nj, const double *c, double *F, void *ctx) {
+    (void)n; (void)nj; (void)c; (void)F; (void)ctx;
+    return -1;
+}
+
 int main(void) {
     srand(99);
     const int n = 3, nj = 40;
@@ -97,6 +103,15 @@ int main(void) {
     ctx.fail = 1;
     st = bandsolver_f_newton(1, m, fill_linear, &ctx, c, &opts, &res, NULL, NULL, NULL);
     check(st == BANDSOLVER_CALLBACK_ERROR, "C callback error propagates");
+    ctx.fail = 0;
+    for (int j = 0; j < m; j++) c[j] = 0;
+    opts.jacobian_reuse = 1;
+    st = bandsolver_f_newton_ex(1, m, fill_linear, failing_residual, &ctx, c, &opts, &res, NULL, NULL, NULL);
+    check(st == BANDSOLVER_CALLBACK_ERROR, "a residual callback returning -1 is an error, not a missing callback");
+    for (int j = 0; j < m; j++) c[j] = 0;
+    opts.pivot = BANDSOLVER_PIVOT_LEGACY;
+    st = bandsolver_f_newton(1, m, fill_linear, &ctx, c, &opts, &res, NULL, NULL, NULL);
+    check(st == BANDSOLVER_INVALID_ARGUMENT, "C-ABI rejects legacy pivoting with Jacobian reuse");
 
     free(A); free(B); free(D); free(G); free(dc);
     return failures ? 1 : 0;

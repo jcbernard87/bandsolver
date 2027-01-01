@@ -75,5 +75,10 @@ int main() {
     bad.reuse_max_iter = 0;
     auto c3 = start();
     check(newton(n, nj, fill, c3.data(), bad).status == Status::invalid_argument, "reuse_max_iter < 1 rejected");
+    bad = o;
+    bad.pivot = Pivot::legacy;
+    check(newton(n, nj, fill, c3.data(), bad).status == Status::invalid_argument, "legacy pivoting with reuse rejected");
+    bad.pivot = static_cast<Pivot>(7);
+    check(newton(n, nj, fill, c3.data(), bad).status == Status::invalid_argument, "unknown pivot with reuse rejected");
     return failures ? 1 : 0;
 }

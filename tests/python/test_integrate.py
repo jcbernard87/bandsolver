@@ -88,3 +88,39 @@ def test_fixed_step_count_has_no_roundoff_sliver(dt, t_end, steps):
     # Regression: accumulated round-off in t used to leave a tiny extra step before t_end.
     r = bs.integrate(res, np.ones((3, 1)), [t_end], jacobian=jac, adaptive=False, dt=dt)
     assert r.stats["steps"] == steps and r.t[-1] == t_end
+
+
+@pytest.mark.parametrize("option", [dict(rel_step=0.0), dict(typical=-1.0), dict(dt0=-1.0), dict(dt_min=-1.0),
+                                    dict(dt_max=-1.0), dict(dt_min=0.2, dt_max=0.1), dict(max_steps=0),
+                                    dict(reuse_alpha_change=-1.0)])
+def test_invalid_options_are_rejected(option):
+    with pytest.raises(ValueError, match="invalid arguments or options"):
+        bs.integrate(res, np.ones((3, 1)), [1.0], **option)
+
+
+def test_singular_matrix_reduces_the_step():
+    # y' = y: the iteration matrix 1/h - 1 is exactly zero for the first step, h = 1.
+    def jacobian(t, c, cd, alpha):
+        return np.zeros((3, 1, 1)), np.full((3, 1, 1), alpha - 1), np.zeros((3, 1, 1))
+
+    r = bs.integrate(lambda t, c, cd: cd - c, np.ones((3, 1)), [2.0], jacobian=jacobian, dt0=1.0)
+    assert r.stats["rejected_newton"] >= 1
+    np.testing.assert_allclose(r.y[-1], np.exp(2.0), atol=1e-2)
+
+
+def test_non_finite_jacobian_is_named():
+    def jacobian(t, c, cd, alpha):
+        return np.zeros((3, 1, 1)), np.full((3, 1, 1), np.nan), np.zeros((3, 1, 1))
+
+    with pytest.raises(bs.IntegrationError, match="non-finite"):
+        bs.integrate(res, np.ones((3, 1)), [1.0], jacobian=jacobian)
+
+
+def test_callback_shapes():
+    with pytest.raises(ValueError, match="F has shape"):
+        bs.integrate(lambda t, c, cd: res(t, c, cd).T, np.ones((3, 1)), [1.0], jacobian=jac)
+    with pytest.raises(ValueError, match="B has shape"):
+        bs.integrate(res, np.ones((3, 1)), [1.0], jacobian=lambda *a: [b.T for b in jac(*a)])
+    flat = bs.integrate(lambda t, c, cd: res(t, c, cd).ravel(), np.ones((3, 1)), [1.0],
+                        jacobian=lambda *a: [b.ravel() for b in jac(*a)])
+    np.testing.assert_array_equal(flat.y, bs.integrate(res, np.ones((3, 1)), [1.0], jacobian=jac).y)

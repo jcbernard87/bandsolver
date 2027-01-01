@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <string>
 #include <vector>
 
 using namespace bandsolver;
@@ -170,6 +172,68 @@ int main() {
         auto bad = [](double, const double*, const double*, double*) { throw std::runtime_error("boom"); };
         r = integrate(1, 3, bad, lin_jac, 0.0, y0.data(), nullptr, {1.0}, {}, IntegratorOptions{});
         check(r.status == Status::callback_error && r.callback_exception, "residual exception captured");
+    }
+    // 7. Every option is checked before any callback runs.
+    {
+        auto rejected = [&](void (*set)(IntegratorOptions&)) {
+            IntegratorOptions o;
+            set(o);
+            auto r = integrate(1, 3, lin_res, {}, 0.0, y0.data(), nullptr, {1.0}, {}, o);
+            return r.status == Status::invalid_argument && !r.callback_exception;
+        };
+        check(rejected([](IntegratorOptions& o) { o.fd.rel_step = 0; }), "fd.rel_step = 0 rejected");
+        check(rejected([](IntegratorOptions& o) { o.fd.typical = -1; }), "fd.typical < 0 rejected");
+        check(rejected([](IntegratorOptions& o) { o.dt0 = -1; }), "dt0 < 0 rejected");
+        check(rejected([](IntegratorOptions& o) { o.dt_min = -1; }), "dt_min < 0 rejected");
+        check(rejected([](IntegratorOptions& o) { o.dt_max = -1; }), "dt_max < 0 rejected");
+        check(rejected([](IntegratorOptions& o) { o.dt_min = 0.2; o.dt_max = 0.1; }), "dt_min > dt_max rejected");
+        check(rejected([](IntegratorOptions& o) { o.max_steps = 0; }), "max_steps < 1 rejected");
+        check(rejected([](IntegratorOptions& o) { o.reuse_alpha_change = -1; }), "reuse_alpha_change < 0 rejected");
+    }
+    // 8. A bad Jacobian at one step size makes the step smaller; it ends the run only if that does not help.
+    {
+        // y' = y: the iteration matrix 1/h - 1 is exactly zero for h = 1.
+        auto res = [](double, const double* y, const double* yd, double* F) {
+            for (int j = 0; j < 3; ++j) F[j] = yd[j] - y[j];
+        };
+        auto jac = [](double, const double*, const double*, double a, BlockSystem& s) {
+            for (int j = 0; j < 3; ++j) s.B(j, 0, 0) = a - 1;
+        };
+        IntegratorOptions o;
+        o.dt0 = 1.0;
+        auto r = integrate(1, 3, res, jac, 0.0, y0.data(), nullptr, {2.0}, {}, o);
+        check(r.status == Status::ok && r.stats.rejected_newton >= 1 &&
+                  std::abs(r.y.back()[0] - std::exp(2.0)) < 1e-2,
+              "singular iteration matrix: step reduced, run completed");
+
+        // y' = -sqrt(y), y = (1 - t/2)^2: the first predictor is negative, where the Jacobian is NaN.
+        auto sres = [](double, const double* y, const double* yd, double* F) {
+            for (int j = 0; j < 3; ++j) F[j] = yd[j] + std::sqrt(std::max(y[j], 0.0));
+        };
+        auto sjac = [](double, const double* y, const double*, double a, BlockSystem& s) {
+            for (int j = 0; j < 3; ++j) s.B(j, 0, 0) = a + 0.5 / std::sqrt(y[j]);
+        };
+        std::vector<double> yd0 = {-1.0, -1.0, -1.0};
+        o.dt0 = 1.5;
+        r = integrate(1, 3, sres, sjac, 0.0, y0.data(), yd0.data(), {1.5}, {}, o);
+        check(r.status == Status::ok && r.stats.rejected_newton >= 1 && std::abs(r.y.back()[0] - 0.0625) < 1e-3,
+              "non-finite Jacobian: step reduced, run completed");
+
+        auto zero = [](double, const double*, const double*, double, BlockSystem&) {};
+        auto nan = [](double, const double*, const double*, double, BlockSystem& s) {
+            s.B(1, 0, 0) = std::numeric_limits<double>::quiet_NaN();
+        };
+        for (bool adaptive : {true, false}) {
+            IntegratorOptions f;
+            f.adaptive = adaptive;
+            f.dt = 0.1;
+            r = integrate(1, 3, lin_res, zero, 0.0, y0.data(), nullptr, {1.0}, {}, f);
+            check(r.status == Status::singular && r.message.find(to_string(Status::singular)) != std::string::npos,
+                  "always singular: reported as singular");
+            r = integrate(1, 3, lin_res, nan, 0.0, y0.data(), nullptr, {1.0}, {}, f);
+            check(r.status == Status::non_finite && r.message.find(to_string(Status::non_finite)) != std::string::npos,
+                  "always NaN: reported as non-finite, not singular");
+        }
     }
     return failures ? 1 : 0;
 }
