@@ -43,7 +43,7 @@ typedef struct {
     int pivot;                 /* enum bandsolver_pivot */
     int require_convergence;   /* default 1; 0 with max_iter=1 = archival one-step use */
     int kernel;                /* enum bandsolver_kernel, default FAST (added in 0.1.2) */
-    int jacobian_reuse;        /* modified Newton: 0 (default) or 1 (added in 0.1.2) */
+    int jacobian_reuse;        /* modified Newton: 0 (default) or 1; needs partial pivoting (added in 0.1.2) */
     int reuse_max_iter;        /* max uses of one factorization, default 5 */
     double reuse_contraction;  /* refresh when step_k > this * step_{k-1}, default 0.5 */
 } bandsolver_newton_options;
@@ -55,7 +55,7 @@ typedef struct {
     int fail_node;
     double update_norm;        /* last scaled update norm */
     double step_norm;          /* last max |dc| */
-    double residual_norm;      /* last max |G| */
+    double residual_norm;      /* last max |G|, NaN if G is not finite */
     int jacobian_evaluations;  /* fill calls (added in 0.1.2) */
     int factorizations;        /* block factorizations */
     int residual_evaluations;  /* residual-only calls (reuse) or FD total (newton_fd) */

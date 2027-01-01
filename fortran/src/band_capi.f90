@@ -190,6 +190,7 @@ contains
         end if
         call c_f_procpointer(self%cres, cres)
         ierr = cres(int(n, c_int), int(nj, c_int), c, F, self%ctx)
+        if (ierr /= 0) ierr = 1     ! a user code must not be read as RESIDUAL_NOT_PROVIDED
     end subroutine c_problem_residual
 
     integer(c_int) function bandsolver_f_newton(n, nj, fill, ctx, c, opts, res, update_history, &

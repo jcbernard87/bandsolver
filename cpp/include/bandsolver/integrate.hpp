@@ -12,7 +12,8 @@
 // Error control uses a weighted RMS norm, weights 1/(atol + rtol|c|), over the differential
 // variables (entries flagged in `algebraic` are excluded; they are still solved for). The
 // local error is estimated from the corrector-predictor difference (Milne), and steps are
-// shortened to land exactly on each requested output time.
+// shortened to land exactly on each requested output time. A step whose Newton iteration fails,
+// or whose iteration matrix is singular or not finite, is retried with a smaller step.
 #ifndef BANDSOLVER_INTEGRATE_HPP
 #define BANDSOLVER_INTEGRATE_HPP
 
@@ -38,7 +39,7 @@ struct IntegratorOptions {
     double atol = 1e-8;
     double dt = 0.0;                // fixed step (adaptive = false); required > 0 there
     double dt0 = 0.0;               // initial step (adaptive); 0 = automatic
-    double dt_min = 0.0;
+    double dt_min = 0.0;            // at most dt_max
     double dt_max = 0.0;            // 0 = unbounded
     bool jacobian_reuse = true;
     double reuse_alpha_change = 0.3;

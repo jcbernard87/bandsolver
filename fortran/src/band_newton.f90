@@ -8,6 +8,7 @@
 !> of one linearized correction per call.
 module bandsolver_newton
     use, intrinsic :: iso_fortran_env, only: dp => real64
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
     use bandsolver_kernel
     use bandsolver_factor, only: band_factorization, band_factor, band_factor_solve
     implicit none
@@ -49,6 +50,7 @@ module bandsolver_newton
         integer :: kernel = KERNEL_FAST             !< Fortran loop organisation (see bandsolver_kernel)
         !> Jacobian reuse (modified Newton): keep the factorization while updates contract
         !> (step_k <= reuse_contraction*step_{k-1}) and it has been used < reuse_max_iter times.
+        !> The factorization always uses partial pivoting, so PIVOT_LEGACY is rejected with it.
         logical :: jacobian_reuse = .false.
         integer :: reuse_max_iter = 5
         real(dp) :: reuse_contraction = 0.5_dp
@@ -61,7 +63,7 @@ module bandsolver_newton
         logical :: converged = .false.
         real(dp), allocatable :: update_norm(:)    !< scaled max |dc|/(atol+rtol|c|), per iteration
         real(dp), allocatable :: step_norm(:)      !< max |dc|, per iteration
-        real(dp), allocatable :: residual_norm(:)  !< max |G| at the start of each iteration
+        real(dp), allocatable :: residual_norm(:)  !< max |G| at the start of each iteration (NaN if not finite)
         integer :: residual_evaluations = 0        !< residual-only calls (reuse) / band_newton_fd total
         integer :: jacobian_evaluations = 0        !< fill calls
         integer :: factorizations = 0              !< block factorizations (full Newton: one per iteration)
@@ -87,7 +89,7 @@ contains
         type(newton_result), intent(out) :: res
 
         real(dp), allocatable :: A(:,:,:), B(:,:,:), D(:,:,:), G(:,:), dc(:,:), F(:,:)
-        real(dp) :: X(n,n), Y(n,n), snorm, prev_step
+        real(dp) :: X(n,n), Y(n,n), rnorm, snorm, prev_step
         type(band_factorization) :: fac
         logical :: refresh, need_jacobian, have_residual
         integer :: it, ierr, uses
@@ -95,7 +97,9 @@ contains
         allocate(res%update_norm(0), res%step_norm(0), res%residual_norm(0))
         if (n < 1 .or. nj < 3 .or. opts%max_iter < 1 .or. .not. (opts%damping > 0 .and. opts%damping <= 1) &
             .or. opts%rtol < 0 .or. opts%atol < 0 .or. (opts%rtol == 0 .and. opts%atol == 0) &
-            .or. (opts%jacobian_reuse .and. (opts%reuse_max_iter < 1 .or. .not. (opts%reuse_contraction > 0)))) then
+            .or. (opts%jacobian_reuse .and. (opts%reuse_max_iter < 1 .or. .not. (opts%reuse_contraction > 0) &
+                  .or. opts%pivot /= PIVOT_PARTIAL &
+                  .or. (opts%kernel /= KERNEL_FAST .and. opts%kernel /= KERNEL_REFERENCE)))) then
             res%status = BAND_INVALID_ARGUMENT
             return
         end if
@@ -127,7 +131,9 @@ contains
                 end if
                 res%jacobian_evaluations = res%jacobian_evaluations + 1
             end if
-            res%residual_norm = [res%residual_norm, maxval(abs(G))]
+            rnorm = maxval(abs(G))
+            if (.not. all(ieee_is_finite(G))) rnorm = ieee_value(rnorm, ieee_quiet_nan)   ! maxval may skip NaN
+            res%residual_norm = [res%residual_norm, rnorm]
 
             if (.not. opts%jacobian_reuse) then
                 call band_solve(n, nj, A, B, D, G, dc, res%status, X=X, Y=Y, pivot=opts%pivot, kernel=opts%kernel, &

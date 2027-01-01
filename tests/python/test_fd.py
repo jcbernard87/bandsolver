@@ -129,3 +129,26 @@ def test_option_validation():
         bs.newton_fd(p.residual, start(2, 5), typical=-1)
     with pytest.raises(ValueError):
         bs.fd_jacobian(p.residual, np.zeros(5))
+
+
+def test_callback_arrays_must_have_the_right_shape(backend):
+    """A transposed array has the right size but means something else; a flat one is unambiguous."""
+    p = Problem(2, 5, 1)
+    c = start(2, 5)
+    with pytest.raises(ValueError, match=r"F has shape \(2, 5\), expected \(5, 2\)"):
+        bs.fd_jacobian(lambda x: p.residual(x).T, c, backend=backend)
+
+    def transposed_G(x):
+        A, B, D, G, X, Y = p.fill(x)
+        return A, B, D, G.T, X, Y
+
+    def transposed_A(x):
+        A, B, D, G, X, Y = p.fill(x)
+        return A.T, B, D, G, X, Y
+
+    with pytest.raises(ValueError, match="G has shape"):
+        bs.newton(transposed_G, c, backend=backend)
+    with pytest.raises(ValueError, match="A has shape"):
+        bs.newton(transposed_A, c, backend=backend)
+    flat = bs.newton(lambda x: [a.ravel() for a in p.fill(x)], c, backend=backend)
+    np.testing.assert_array_equal(flat.c, bs.newton(p.fill, c, backend=backend).c)

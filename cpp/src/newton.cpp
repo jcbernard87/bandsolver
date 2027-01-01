@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace bandsolver {
 
@@ -12,7 +13,8 @@ NewtonResult newton(int n, int nj, const FillFunction& fill, double* c, const Ne
     NewtonResult res;
     if (n < 1 || nj < 3 || !fill || !c || opts.max_iter < 1 || !(opts.damping > 0 && opts.damping <= 1) ||
         opts.rtol < 0 || opts.atol < 0 || (opts.rtol == 0 && opts.atol == 0) ||
-        (opts.jacobian_reuse && (opts.reuse_max_iter < 1 || !(opts.reuse_contraction > 0)))) {
+        (opts.jacobian_reuse &&
+         (opts.reuse_max_iter < 1 || !(opts.reuse_contraction > 0) || opts.pivot != Pivot::partial))) {
         res.status = Status::invalid_argument;
         return res;
     }
@@ -46,7 +48,8 @@ NewtonResult newton(int n, int nj, const FillFunction& fill, double* c, const Ne
             return res;
         }
         double rnorm = 0;
-        for (std::size_t i = 0; i < nv; ++i) rnorm = std::max(rnorm, std::abs(G[i]));
+        for (std::size_t i = 0; i < nv; ++i)   // once NaN, std::max keeps it
+            rnorm = std::isfinite(G[i]) ? std::max(rnorm, std::abs(G[i])) : std::numeric_limits<double>::quiet_NaN();
         res.residual_norm.push_back(rnorm);
 
         SolveInfo info;

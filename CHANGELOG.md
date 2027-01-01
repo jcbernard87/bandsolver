@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **C residual callbacks that return −1** now stop the solve with `CALLBACK_ERROR`, like any other nonzero code. The value was read as "no residual callback", so the failure was ignored.
+- **`integrate`, adaptive mode:** a singular or non-finite Jacobian at one step size now makes the step smaller instead of ending the run. If the run still has to stop, the message and status say which of the two it was.
+- **`integrate` options** are all checked at the start. An invalid `rel_step` or `typical` was reported as an exception in a user callback; negative `dt0`, `dt_min`, `dt_max` or `reuse_alpha_change`, `dt_min > dt_max` and `max_steps < 1` were accepted.
+- **Recorded residual norm:** it is NaN when the residual is not finite. NaN entries were skipped, so the norm looked small or zero.
+- **Benchmarks:** the Jacobian counts of the "Jacobian reuse" rows were the Newton iteration counts.
+
+### Changed
+- **Legacy pivoting with Jacobian reuse is rejected.** The reused factorization always uses partial pivoting, so the option was silently ignored.
+- **Python callbacks:** an array of the right size but the wrong shape (for example a transposed one) raises `ValueError`. Flat arrays are still accepted.
+
 ## 0.1.3 — 2026-11-10
 
 ### Added

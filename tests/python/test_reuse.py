@@ -70,3 +70,11 @@ def test_reuse_option_validation():
         bs.newton(p.fill, start(2, 10), jacobian_reuse=True, reuse_max_iter=0)
     with pytest.raises(ValueError):
         bs.newton_fd(p.residual, start(2, 10), jacobian_reuse=True, reuse_contraction=0)
+
+
+def test_legacy_pivoting_with_reuse_is_rejected(backend):
+    p = Problem(2, 10, 1)
+    with pytest.raises(ValueError, match="legacy"):
+        bs.newton(p.fill, start(2, 10), jacobian_reuse=True, pivot="legacy", backend=backend)
+    with pytest.raises(ValueError, match="legacy"):
+        bs.newton_fd(p.residual, start(2, 10), jacobian_reuse=True, pivot="legacy", backend=backend)

@@ -2,12 +2,14 @@
 ! manufactured solution c* = sin(pi x); D = 1 (linear) or D = 1 + c^2 (nonlinear).
 module newton_test_problem
     use, intrinsic :: iso_fortran_env, only: dp => real64
+    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan, ieee_is_nan
     use bandsolver_newton
     implicit none
     real(dp), parameter :: pi = acos(-1.0_dp)
     type, extends(band_problem) :: diffusion_bvp
         logical :: nonlinear = .true.
         logical :: fail = .false.
+        logical :: nan_residual = .false.
     contains
         procedure :: fill => diffusion_fill
     end type diffusion_bvp
@@ -58,6 +60,7 @@ contains
             B(1,1,j) = (Dplus + Dminus - 0.5_dp*dprime(self, cp)*(c(1,j+1) - c(1,j)) &
                         + 0.5_dp*dprime(self, cm)*(c(1,j) - c(1,j-1)))/h**2
         end do
+        if (self%nan_residual) G(1,5) = ieee_value(1.0_dp, ieee_quiet_nan)
         if (.false.) X = Y   ! endpoint blocks unused in this problem
     end subroutine diffusion_fill
 end module newton_test_problem
@@ -127,6 +130,21 @@ program test_newton
     opts%damping = 0
     call band_newton(prob, 1, nj, c, opts, res)
     call check(res%status == BAND_INVALID_ARGUMENT, 'damping = 0 rejected')
+    opts = newton_options()
+
+    ! A NaN in G must show in the recorded norm, wherever it is.
+    prob%nan_residual = .true.
+    call band_newton(prob, 1, nj, c, opts, res)
+    call check(res%status == BAND_NON_FINITE .and. ieee_is_nan(res%residual_norm(1)), &
+               'NaN residual gives a NaN residual norm')
+    prob%nan_residual = .false.
+
+    opts%jacobian_reuse = .true.; opts%pivot = PIVOT_LEGACY
+    call band_newton(prob, 1, nj, c, opts, res)
+    call check(res%status == BAND_INVALID_ARGUMENT, 'legacy pivoting with reuse rejected')
+    opts%pivot = PIVOT_PARTIAL; opts%kernel = 7
+    call band_newton(prob, 1, nj, c, opts, res)
+    call check(res%status == BAND_INVALID_ARGUMENT, 'unknown kernel with reuse rejected')
 
     if (n_failures > 0) error stop 1
 end program test_newton

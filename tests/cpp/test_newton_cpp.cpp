@@ -113,6 +113,11 @@ int main() {
     }
     check(r.status == Status::callback_error && rethrown, "callback exception captured and rethrowable");
 
+    // A NaN in G must show in the recorded norm, wherever it is.
+    r = newton(1, nj, [&](const double* x, BlockSystem& s) { wrap(nl)(x, s); s.G(5, 0) = std::nan(""); }, c.data());
+    check(r.status == Status::non_finite && r.residual_norm.size() == 1 && std::isnan(r.residual_norm[0]),
+          "NaN residual gives a NaN residual norm");
+
     o = NewtonOptions{};
     o.damping = 0;
     check(newton(1, nj, wrap(nl), c.data(), o).status == Status::invalid_argument, "damping = 0 rejected");

@@ -31,6 +31,24 @@ void require_size(const Arr& a, py::ssize_t expected, const char* name) {
                                     std::to_string(expected));
 }
 
+std::string shape_text(const std::vector<py::ssize_t>& shape) {
+    std::string s = "(";
+    for (std::size_t i = 0; i < shape.size(); ++i) s += (i ? ", " : "") + std::to_string(shape[i]);
+    return s + ")";
+}
+
+// A callback may return a flat array or one of exactly the given shape: a transposed array has
+// the right size but would be misread.
+void require_shape(const Arr& a, const std::vector<py::ssize_t>& shape, const char* name) {
+    py::ssize_t size = 1;
+    for (auto d : shape) size *= d;
+    require_size(a, size, name);
+    const std::vector<py::ssize_t> got(a.shape(), a.shape() + a.ndim());
+    if (got.size() > 1 && got != shape)
+        throw std::invalid_argument(std::string(name) + " has shape " + shape_text(got) + ", expected " +
+                                    shape_text(shape));
+}
+
 const double* opt_ptr(const std::optional<Arr>& a, py::ssize_t expected, const char* name) {
     if (!a) return nullptr;
     require_size(*a, expected, name);
@@ -81,17 +99,15 @@ void call_fill(const py::function& fill, int n, int nj, const double* c, double*
     auto t = out.cast<py::sequence>();
     if (t.size() != 4 && t.size() != 6)
         throw std::invalid_argument("fill(c) must return (A, B, D, G) or (A, B, D, G, X, Y)");
-    const py::ssize_t nb = static_cast<py::ssize_t>(n) * n * nj, nv = static_cast<py::ssize_t>(n) * nj,
-                      nn = static_cast<py::ssize_t>(n) * n;
     const char* names[6] = {"A", "B", "D", "G", "X", "Y"};
     double* dst[6] = {A, B, D, G, X, Y};
-    const py::ssize_t sizes[6] = {nb, nb, nb, nv, nn, nn};
+    const std::vector<py::ssize_t> shapes[6] = {{nj, n, n}, {nj, n, n}, {nj, n, n}, {nj, n}, {n, n}, {n, n}};
     for (std::size_t i = 0; i < t.size(); ++i) {
         if (t[i].is_none() && i >= 4) continue;
         Arr a = Arr::ensure(t[i]);
         if (!a) throw std::invalid_argument(std::string("fill output ") + names[i] + " is not numeric");
-        require_size(a, sizes[i], names[i]);
-        std::copy(a.data(), a.data() + sizes[i], dst[i]);
+        require_shape(a, shapes[i], names[i]);
+        std::copy(a.data(), a.data() + a.size(), dst[i]);
     }
 }
 
@@ -205,7 +221,7 @@ void call_residual(const py::function& residual, int n, int nj, const double* c,
     std::copy(c, c + static_cast<std::size_t>(n) * nj, cv.mutable_data());
     Arr f = Arr::ensure(residual(cv));
     if (!f) throw std::invalid_argument("residual(c) must return a numeric array");
-    require_size(f, static_cast<py::ssize_t>(n) * nj, "F");
+    require_shape(f, {nj, n}, "F");
     std::copy(f.data(), f.data() + f.size(), F);
 }
 
@@ -409,7 +425,7 @@ py::dict integrate(int n, int nj, const py::function& residual, const std::optio
     bandsolver::DaeResidual R = [&](double t, const double* c, const double* cd, double* F) {
         Arr f = Arr::ensure(residual(t, state_array(n, nj, c), state_array(n, nj, cd)));
         if (!f) throw std::invalid_argument("residual(t, c, cdot) must return a numeric array");
-        require_size(f, N, "F");
+        require_shape(f, {nj, n}, "F");
         std::copy(f.data(), f.data() + N, F);
     };
     bandsolver::DaeJacobian Jf;
@@ -419,16 +435,15 @@ py::dict integrate(int n, int nj, const py::function& residual, const std::optio
             auto seq = out.cast<py::sequence>();
             if (seq.size() != 3 && seq.size() != 5)
                 throw std::invalid_argument("jacobian(t, c, cdot, alpha) must return (A, B, D) or (A, B, D, X, Y)");
-            const py::ssize_t nb = N * n, nn = static_cast<py::ssize_t>(n) * n;
             double* dst[5] = {s.A().data(), s.B().data(), s.D().data(), s.X().data(), s.Y().data()};
-            const py::ssize_t sizes[5] = {nb, nb, nb, nn, nn};
+            const std::vector<py::ssize_t> shapes[5] = {{nj, n, n}, {nj, n, n}, {nj, n, n}, {n, n}, {n, n}};
             const char* names[5] = {"A", "B", "D", "X", "Y"};
             for (std::size_t i = 0; i < seq.size(); ++i) {
                 if (seq[i].is_none()) continue;
                 Arr a = Arr::ensure(seq[i]);
                 if (!a) throw std::invalid_argument(std::string("jacobian output ") + names[i] + " is not numeric");
-                require_size(a, sizes[i], names[i]);
-                std::copy(a.data(), a.data() + sizes[i], dst[i]);
+                require_shape(a, shapes[i], names[i]);
+                std::copy(a.data(), a.data() + a.size(), dst[i]);
             }
         };
     }

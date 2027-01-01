@@ -4,6 +4,7 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <string>
 #include <utility>
 
 #include "bandsolver/factor.hpp"
@@ -39,7 +40,9 @@ IntegrationResult integrate(int n, int nj, const DaeResidual& residual, const Da
     const std::size_t N = static_cast<std::size_t>(n) * nj;
     bool bad = n < 1 || nj < 3 || !residual || !c0 || t_out.empty() || (o.max_order != 1 && o.max_order != 2) ||
                !(o.rtol >= 0) || !(o.atol >= 0) || (o.rtol == 0 && o.atol == 0) || o.max_newton_iter < 1 ||
-               !(o.newton_tol > 0) || (!o.adaptive && !(o.dt > 0)) || (!algebraic.empty() && algebraic.size() != N);
+               !(o.newton_tol > 0) || (!o.adaptive && !(o.dt > 0)) || (!algebraic.empty() && algebraic.size() != N) ||
+               !(o.dt0 >= 0) || !(o.dt_min >= 0) || !(o.dt_max >= 0) || (o.dt_max > 0 && o.dt_min > o.dt_max) ||
+               !(o.reuse_alpha_change >= 0) || o.max_steps < 1 || !(o.fd.rel_step > 0) || !(o.fd.typical > 0);
     for (std::size_t k = 0; !bad && k < t_out.size(); ++k)
         bad = !(t_out[k] > (k ? t_out[k - 1] : t0));
     if (bad) {
@@ -129,14 +132,14 @@ IntegrationResult integrate(int n, int nj, const DaeResidual& residual, const Da
 
             // Newton on the step.
             c = pred;
-            bool converged = false, fresh = false;
+            bool converged = false, fresh = false, bad_matrix = false;
             if (!o.jacobian_reuse || !have_fac || std::abs(alpha / alpha_fac - 1) > o.reuse_alpha_change)
                 have_fac = false;
             // Attempt 0: current (possibly reused) factorization. Attempt 1: fresh Jacobian.
             // Fixed-step mode cannot shrink the step, so it gets a final attempt with a fresh
             // Jacobian and 5x the Newton iterations (e.g. an inconsistent algebraic start).
             const int attempts = o.adaptive ? 2 : 3;
-            for (int attempt = 0; attempt < attempts && !converged; ++attempt) {
+            for (int attempt = 0; attempt < attempts && !converged && !bad_matrix; ++attempt) {
                 if (attempt >= 1) {
                     if (attempt == 1 && fresh && o.adaptive) break;   // fresh Jacobian failed: shrink step
                     have_fac = false;
@@ -161,12 +164,8 @@ IntegrationResult integrate(int n, int nj, const DaeResidual& residual, const Da
                         ++res.stats.jacobian_evaluations;
                         fac = factor(J.view());
                         ++res.stats.factorizations;
-                        if (!fac.ok()) {
-                            res.status = fac.status();
-                            res.message = "singular iteration matrix";
-                            res.t_reached = cur.t;
-                            return res;
-                        }
+                        bad_matrix = !fac.ok();   // singular or non-finite: a smaller step may help
+                        if (bad_matrix) break;
                         have_fac = true;
                         fresh = true;
                         alpha_fac = alpha;
@@ -199,8 +198,9 @@ IntegrationResult integrate(int n, int nj, const DaeResidual& residual, const Da
                 have_fac = false;
                 h = hstep * 0.25;
                 if ((o.dt_min > 0 && h < o.dt_min) || h < eps_t || !o.adaptive) {
-                    res.status = Status::not_converged;
-                    res.message = "Newton failed to converge";
+                    res.status = bad_matrix ? fac.status() : Status::not_converged;
+                    res.message = bad_matrix ? std::string("iteration matrix: ") + to_string(fac.status())
+                                             : "Newton failed to converge";
                     res.t_reached = cur.t;
                     return res;
                 }
