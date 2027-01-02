@@ -142,9 +142,6 @@ program test_newton
     opts%jacobian_reuse = .true.; opts%pivot = PIVOT_LEGACY
     call band_newton(prob, 1, nj, c, opts, res)
     call check(res%status == BAND_INVALID_ARGUMENT, 'legacy pivoting with reuse rejected')
-    opts%pivot = PIVOT_PARTIAL; opts%kernel = 7
-    call band_newton(prob, 1, nj, c, opts, res)
-    call check(res%status == BAND_INVALID_ARGUMENT, 'unknown kernel with reuse rejected')
 
     if (n_failures > 0) error stop 1
 end program test_newton

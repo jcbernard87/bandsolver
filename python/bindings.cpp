@@ -55,9 +55,12 @@ const double* opt_ptr(const std::optional<Arr>& a, py::ssize_t expected, const c
     return a->data();
 }
 
+// Fortran reports nodes from 1, and 0 for none; here they count from 0, and -1 is none.
+int to_zero_based(int fortran_node) { return fortran_node > 0 ? fortran_node - 1 : -1; }
+
 py::tuple solve(int n, int nj, const Arr& A, const Arr& B, const Arr& D, const Arr& G,
                 const std::optional<Arr>& X, const std::optional<Arr>& Y, int pivot, const std::string& backend,
-                int kernel, int singular) {
+                int singular) {
     if (n < 1 || nj < 3) throw std::invalid_argument("require n >= 1 and nj >= 3");
     const py::ssize_t nb = static_cast<py::ssize_t>(n) * n * nj, nv = static_cast<py::ssize_t>(n) * nj;
     require_size(A, nb, "A"); require_size(B, nb, "B"); require_size(D, nb, "D"); require_size(G, nv, "G");
@@ -80,22 +83,28 @@ py::tuple solve(int n, int nj, const Arr& A, const Arr& B, const Arr& D, const A
     } else if (backend == "fortran") {
         {
             py::gil_scoped_release release;
-            status = bandsolver_f_solve_ex(n, nj, A.data(), B.data(), D.data(), G.data(), xp, yp, pivot, kernel,
-                                           singular, dc.mutable_data(), &fail_node, &min_rel_pivot);
+            const bandsolver_solve_options o{pivot, singular};
+            status = bandsolver_f_solve(n, nj, A.data(), B.data(), D.data(), G.data(), xp, yp, &o,
+                                        dc.mutable_data(), &fail_node, &min_rel_pivot);
         }
-        fail_node = fail_node > 0 ? fail_node - 1 : -1;  // 1-based -> 0-based
+        fail_node = to_zero_based(fail_node);
     } else {
         throw std::invalid_argument("backend must be 'cpp' or 'fortran'");
     }
     return py::make_tuple(dc, status, fail_node, min_rel_pivot);
 }
 
+// A copy of a state, shape (nj, n).
+Arr state_array(int n, int nj, const double* src) {
+    Arr a({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
+    std::copy(src, src + static_cast<std::size_t>(n) * nj, a.mutable_data());
+    return a;
+}
+
 // Calls the Python fill(c) and copies its (A, B, D, G[, X, Y]) into the output buffers.
 void call_fill(const py::function& fill, int n, int nj, const double* c, double* A, double* B, double* D,
                double* G, double* X, double* Y) {
-    Arr cv({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    std::copy(c, c + static_cast<std::size_t>(n) * nj, cv.mutable_data());
-    py::object out = fill(cv);
+    py::object out = fill(state_array(n, nj, c));
     auto t = out.cast<py::sequence>();
     if (t.size() != 4 && t.size() != 6)
         throw std::invalid_argument("fill(c) must return (A, B, D, G) or (A, B, D, G, X, Y)");
@@ -111,15 +120,30 @@ void call_fill(const py::function& fill, int n, int nj, const double* c, double*
     }
 }
 
-struct FortranCtx {
-    const py::function* fill;
+// Calls the Python residual(c) and copies F into the output buffer.
+void call_residual(const py::function& residual, int n, int nj, const double* c, double* F) {
+    Arr f = Arr::ensure(residual(state_array(n, nj, c)));
+    if (!f) throw std::invalid_argument("residual(c) must return a numeric array");
+    require_shape(f, {nj, n}, "F");
+    std::copy(f.data(), f.data() + f.size(), F);
+}
+
+// The Python callbacks of one call into the Fortran library. Exceptions must not unwind through
+// Fortran frames, so they are kept here and rethrown afterwards.
+struct Callbacks {
+    const py::function* fill = nullptr;
+    const py::function* residual = nullptr;
     std::exception_ptr error;
+
+    void rethrow() const {
+        if (error) std::rethrow_exception(error);
+    }
 };
 
-extern "C" int fortran_trampoline(int n, int nj, const double* c, double* A, double* B, double* D, double* G,
-                                  double* X, double* Y, void* ctx) {
-    auto* f = static_cast<FortranCtx*>(ctx);
-    try {  // exceptions must not unwind through Fortran frames
+extern "C" int fill_trampoline(int n, int nj, const double* c, double* A, double* B, double* D, double* G, double* X,
+                               double* Y, void* ctx) {
+    auto* f = static_cast<Callbacks*>(ctx);
+    try {
         call_fill(*f->fill, n, nj, c, A, B, D, G, X, Y);
         return 0;
     } catch (...) {
@@ -128,45 +152,91 @@ extern "C" int fortran_trampoline(int n, int nj, const double* c, double* A, dou
     }
 }
 
-struct FortranPairCtx {
-    const py::function* fill;
-    const py::function* residual;
-    std::exception_ptr error;
+extern "C" int residual_trampoline(int n, int nj, const double* c, double* F, void* ctx) {
+    auto* f = static_cast<Callbacks*>(ctx);
+    try {
+        call_residual(*f->residual, n, nj, c, F);
+        return 0;
+    } catch (...) {
+        f->error = std::current_exception();
+        return 1;
+    }
+}
+
+// The options checked and collected by _newton_options in the Python package.
+bandsolver::NewtonOptions newton_options(const py::dict& opt) {
+    bandsolver::NewtonOptions o;
+    o.rtol = opt["rtol"].cast<double>();
+    o.atol = opt["atol"].cast<double>();
+    o.damping = opt["damping"].cast<double>();
+    o.max_iter = opt["max_iter"].cast<int>();
+    o.pivot = static_cast<bandsolver::Pivot>(opt["pivot"].cast<int>());
+    o.require_convergence = opt["require_convergence"].cast<bool>();
+    o.jacobian_reuse = opt["jacobian_reuse"].cast<bool>();
+    o.reuse_max_iter = opt["reuse_max_iter"].cast<int>();
+    o.reuse_contraction = opt["reuse_contraction"].cast<double>();
+    if (o.max_iter < 1) throw std::invalid_argument("max_iter must be >= 1");  // the histories' length
+    return o;
+}
+
+bandsolver_newton_options to_fortran(const bandsolver::NewtonOptions& o) {
+    return {o.rtol, o.atol, o.damping, o.max_iter, static_cast<int>(o.pivot), o.require_convergence ? 1 : 0,
+            o.jacobian_reuse ? 1 : 0, o.reuse_max_iter, o.reuse_contraction};
+}
+
+py::dict to_dict(const bandsolver::NewtonResult& res) {
+    py::dict r;
+    r["status"] = static_cast<int>(res.status);
+    r["iterations"] = res.iterations;
+    r["converged"] = res.converged;
+    r["fail_node"] = res.fail_node;
+    r["update_norm"] = res.update_norm;
+    r["step_norm"] = res.step_norm;
+    r["residual_norm"] = res.residual_norm;
+    r["jacobian_evaluations"] = res.jacobian_evaluations;
+    r["factorizations"] = res.factorizations;
+    r["residual_evaluations"] = res.residual_evaluations;
+    return r;
+}
+
+// A result of the Fortran library, with histories of max_iter values.
+struct FortranNewtonResult {
+    explicit FortranNewtonResult(int max_iter) : update(max_iter), step(max_iter), residual(max_iter) {}
+
+    bandsolver_newton_result res{};
+    std::vector<double> update, step, residual;
+
+    bandsolver::NewtonResult to_cpp() const {
+        // The residual is recorded before each solve, step and update after a successful one.
+        const int nres = std::min(res.iterations, static_cast<int>(residual.size()));
+        const bool last_solved = res.status == BANDSOLVER_OK || res.status == BANDSOLVER_NOT_CONVERGED;
+        const int nstep = last_solved ? nres : std::max(nres - 1, 0);
+        bandsolver::NewtonResult r;
+        r.status = static_cast<bandsolver::Status>(res.status);
+        r.iterations = res.iterations;
+        r.converged = res.converged != 0;
+        r.fail_node = to_zero_based(res.fail_node);
+        r.update_norm.assign(update.begin(), update.begin() + nstep);
+        r.step_norm.assign(step.begin(), step.begin() + nstep);
+        r.residual_norm.assign(residual.begin(), residual.begin() + nres);
+        r.jacobian_evaluations = res.jacobian_evaluations;
+        r.factorizations = res.factorizations;
+        r.residual_evaluations = res.residual_evaluations;
+        return r;
+    }
 };
 
-extern "C" int pair_fill(int n, int nj, const double* c, double* A, double* B, double* D, double* G, double* X,
-                         double* Y, void* ctx) {
-    auto* f = static_cast<FortranPairCtx*>(ctx);
-    try { call_fill(*f->fill, n, nj, c, A, B, D, G, X, Y); return 0; }
-    catch (...) { f->error = std::current_exception(); return 1; }
-}
-
-void call_residual(const py::function& residual, int n, int nj, const double* c, double* F);
-
-extern "C" int pair_residual(int n, int nj, const double* c, double* F, void* ctx) {
-    auto* f = static_cast<FortranPairCtx*>(ctx);
-    try { call_residual(*f->residual, n, nj, c, F); return 0; }
-    catch (...) { f->error = std::current_exception(); return 1; }
-}
-
-py::dict newton(int n, int nj, const py::function& fill, const Arr& c0, double rtol, double atol, double damping,
-                int max_iter, int pivot, bool require_convergence, const std::string& backend, int kernel,
-                bool jacobian_reuse, int reuse_max_iter, double reuse_contraction,
-                const std::optional<py::function>& residual) {
+py::dict newton(int n, int nj, const py::function& fill, const Arr& c0, const py::dict& options,
+                const std::string& backend, const std::optional<py::function>& residual) {
     if (n < 1 || nj < 3) throw std::invalid_argument("require n >= 1 and nj >= 3");
-    if (max_iter < 1) throw std::invalid_argument("max_iter must be >= 1");
+    const bandsolver::NewtonOptions o = newton_options(options);
     require_size(c0, static_cast<py::ssize_t>(n) * nj, "c0");
-    Arr c({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    std::copy(c0.data(), c0.data() + c0.size(), c.mutable_data());
-    py::dict r;
+    Arr c = state_array(n, nj, c0.data());
+    bandsolver::NewtonResult res;
     if (backend == "cpp") {
-        bandsolver::NewtonOptions o;
-        o.rtol = rtol; o.atol = atol; o.damping = damping; o.max_iter = max_iter;
-        o.pivot = static_cast<bandsolver::Pivot>(pivot); o.require_convergence = require_convergence;
-        o.jacobian_reuse = jacobian_reuse; o.reuse_max_iter = reuse_max_iter; o.reuse_contraction = reuse_contraction;
         bandsolver::ResidualFunction rf;
         if (residual) rf = [&](const double* x, double* F) { call_residual(*residual, n, nj, x, F); };
-        auto res = bandsolver::newton(
+        res = bandsolver::newton(
             n, nj,
             [&](const double* cc, bandsolver::BlockSystem& s) {
                 call_fill(fill, n, nj, cc, s.A().data(), s.B().data(), s.D().data(), s.G().data(), s.X().data(),
@@ -174,71 +244,20 @@ py::dict newton(int n, int nj, const py::function& fill, const Arr& c0, double r
             },
             c.mutable_data(), o, rf);
         if (res.callback_exception) std::rethrow_exception(res.callback_exception);
-        r["status"] = static_cast<int>(res.status);
-        r["iterations"] = res.iterations;
-        r["converged"] = res.converged;
-        r["fail_node"] = res.fail_node;
-        r["update_norm"] = res.update_norm;
-        r["step_norm"] = res.step_norm;
-        r["residual_norm"] = res.residual_norm;
-        r["jacobian_evaluations"] = res.jacobian_evaluations;
-        r["factorizations"] = res.factorizations;
-        r["residual_evaluations"] = res.residual_evaluations;
     } else if (backend == "fortran") {
-        bandsolver_newton_options o{rtol, atol, damping, max_iter, pivot, require_convergence ? 1 : 0, kernel,
-                                    jacobian_reuse ? 1 : 0, reuse_max_iter, reuse_contraction};
-        bandsolver_newton_result res;
-        std::vector<double> hu(max_iter), hs(max_iter), hr(max_iter);
-        const py::function* rp = residual ? &*residual : nullptr;
-        FortranPairCtx ctx{&fill, rp, nullptr};
-        bandsolver_f_newton_ex(n, nj, pair_fill, rp ? pair_residual : nullptr, &ctx, c.mutable_data(), &o, &res,
-                               hu.data(), hs.data(), hr.data());
-        if (ctx.error) std::rethrow_exception(ctx.error);
-        // Histories: residual is recorded before each solve, step/update after a successful one.
-        const int nres = std::min(res.iterations, max_iter);
-        const int nstep = (res.status == BANDSOLVER_OK || res.status == BANDSOLVER_NOT_CONVERGED) ? nres
-                                                                                                    : std::max(nres - 1, 0);
-        r["status"] = res.status;
-        r["iterations"] = res.iterations;
-        r["converged"] = res.converged != 0;
-        r["fail_node"] = res.fail_node > 0 ? res.fail_node - 1 : -1;
-        r["update_norm"] = std::vector<double>(hu.begin(), hu.begin() + nstep);
-        r["step_norm"] = std::vector<double>(hs.begin(), hs.begin() + nstep);
-        r["residual_norm"] = std::vector<double>(hr.begin(), hr.begin() + nres);
-        r["jacobian_evaluations"] = res.jacobian_evaluations;
-        r["factorizations"] = res.factorizations;
-        r["residual_evaluations"] = res.residual_evaluations;
+        const bandsolver_newton_options fo = to_fortran(o);
+        FortranNewtonResult fr(o.max_iter);
+        Callbacks ctx{&fill, residual ? &*residual : nullptr, nullptr};
+        bandsolver_f_newton(n, nj, fill_trampoline, residual ? residual_trampoline : nullptr, &ctx, c.mutable_data(),
+                            &fo, &fr.res, fr.update.data(), fr.step.data(), fr.residual.data());
+        ctx.rethrow();
+        res = fr.to_cpp();
     } else {
         throw std::invalid_argument("backend must be 'cpp' or 'fortran'");
     }
+    py::dict r = to_dict(res);
     r["c"] = c;
     return r;
-}
-
-// Calls the Python residual(c) and copies F into the output buffer.
-void call_residual(const py::function& residual, int n, int nj, const double* c, double* F) {
-    Arr cv({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    std::copy(c, c + static_cast<std::size_t>(n) * nj, cv.mutable_data());
-    Arr f = Arr::ensure(residual(cv));
-    if (!f) throw std::invalid_argument("residual(c) must return a numeric array");
-    require_shape(f, {nj, n}, "F");
-    std::copy(f.data(), f.data() + f.size(), F);
-}
-
-struct FortranResidualCtx {
-    const py::function* residual;
-    std::exception_ptr error;
-};
-
-extern "C" int fortran_residual_trampoline(int n, int nj, const double* c, double* F, void* ctx) {
-    auto* f = static_cast<FortranResidualCtx*>(ctx);
-    try {  // exceptions must not unwind through Fortran frames
-        call_residual(*f->residual, n, nj, c, F);
-        return 0;
-    } catch (...) {
-        f->error = std::current_exception();
-        return 1;
-    }
 }
 
 bandsolver::FdOptions fd_opts(double rel_step, double typical) {
@@ -260,7 +279,8 @@ py::tuple fd_jacobian(int n, int nj, const py::function& residual, const Arr& c,
     const bandsolver::FdOptions o = fd_opts(rel_step, typical);
     Arr A = blocks(n, nj), B = blocks(n, nj), D = blocks(n, nj);
     Arr G({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    Arr X({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(n)}), Y({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(n)});
+    Arr X({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(n)});
+    Arr Y({static_cast<py::ssize_t>(n), static_cast<py::ssize_t>(n)});
     long evals = 0;
     if (backend == "cpp") {
         bandsolver::BlockSystem s(n, nj);
@@ -273,12 +293,12 @@ py::tuple fd_jacobian(int n, int nj, const py::function& residual, const Arr& c,
         std::copy(s.X().begin(), s.X().end(), X.mutable_data());
         std::copy(s.Y().begin(), s.Y().end(), Y.mutable_data());
     } else if (backend == "fortran") {
-        FortranResidualCtx ctx{&residual, nullptr};
+        Callbacks ctx{nullptr, &residual, nullptr};
         bandsolver_fd_options fo{o.rel_step, o.typical};
-        int st = bandsolver_f_fd_jacobian(n, nj, fortran_residual_trampoline, &ctx, c.data(), &fo, A.mutable_data(),
+        int st = bandsolver_f_fd_jacobian(n, nj, residual_trampoline, &ctx, c.data(), &fo, A.mutable_data(),
                                           B.mutable_data(), D.mutable_data(), G.mutable_data(), X.mutable_data(),
                                           Y.mutable_data(), &evals);
-        if (ctx.error) std::rethrow_exception(ctx.error);
+        ctx.rethrow();
         if (st != 0) throw std::runtime_error("bandsolver_f_fd_jacobian failed with status " + std::to_string(st));
     } else {
         throw std::invalid_argument("backend must be 'cpp' or 'fortran'");
@@ -286,62 +306,32 @@ py::tuple fd_jacobian(int n, int nj, const py::function& residual, const Arr& c,
     return py::make_tuple(A, B, D, G, X, Y, evals);
 }
 
-py::dict newton_fd(int n, int nj, const py::function& residual, const Arr& c0, double rtol, double atol,
-                   double damping, int max_iter, int pivot, bool require_convergence, double rel_step, double typical,
-                   const std::string& backend, int kernel, bool jacobian_reuse, int reuse_max_iter,
-                   double reuse_contraction) {
+py::dict newton_fd(int n, int nj, const py::function& residual, const Arr& c0, const py::dict& options,
+                   double rel_step, double typical, const std::string& backend) {
     if (n < 1 || nj < 3) throw std::invalid_argument("require n >= 1 and nj >= 3");
-    if (max_iter < 1) throw std::invalid_argument("max_iter must be >= 1");
+    const bandsolver::NewtonOptions o = newton_options(options);
     require_size(c0, static_cast<py::ssize_t>(n) * nj, "c0");
-    const bandsolver::FdOptions o = fd_opts(rel_step, typical);
-    Arr c({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    std::copy(c0.data(), c0.data() + c0.size(), c.mutable_data());
-    py::dict r;
+    const bandsolver::FdOptions fd = fd_opts(rel_step, typical);
+    Arr c = state_array(n, nj, c0.data());
+    bandsolver::NewtonResult res;
     if (backend == "cpp") {
-        bandsolver::NewtonOptions no;
-        no.rtol = rtol; no.atol = atol; no.damping = damping; no.max_iter = max_iter;
-        no.pivot = static_cast<bandsolver::Pivot>(pivot); no.require_convergence = require_convergence;
-        no.jacobian_reuse = jacobian_reuse; no.reuse_max_iter = reuse_max_iter; no.reuse_contraction = reuse_contraction;
-        auto res = bandsolver::newton_fd(
-            n, nj, [&](const double* x, double* F) { call_residual(residual, n, nj, x, F); }, c.mutable_data(), no, o);
+        res = bandsolver::newton_fd(
+            n, nj, [&](const double* x, double* F) { call_residual(residual, n, nj, x, F); }, c.mutable_data(), o,
+            fd);
         if (res.callback_exception) std::rethrow_exception(res.callback_exception);
-        r["status"] = static_cast<int>(res.status);
-        r["iterations"] = res.iterations;
-        r["converged"] = res.converged;
-        r["fail_node"] = res.fail_node;
-        r["update_norm"] = res.update_norm;
-        r["step_norm"] = res.step_norm;
-        r["residual_norm"] = res.residual_norm;
-        r["residual_evaluations"] = res.residual_evaluations;
-        r["jacobian_evaluations"] = res.jacobian_evaluations;
-        r["factorizations"] = res.factorizations;
     } else if (backend == "fortran") {
-        bandsolver_newton_options no{rtol, atol, damping, max_iter, pivot, require_convergence ? 1 : 0, kernel,
-                                     jacobian_reuse ? 1 : 0, reuse_max_iter, reuse_contraction};
-        bandsolver_fd_options fo{o.rel_step, o.typical};
-        bandsolver_newton_result res;
-        std::vector<double> hu(max_iter), hs(max_iter), hr(max_iter);
-        long evals = 0;
-        FortranResidualCtx ctx{&residual, nullptr};
-        bandsolver_f_newton_fd(n, nj, fortran_residual_trampoline, &ctx, c.mutable_data(), &no, &fo, &res, hu.data(),
-                               hs.data(), hr.data(), &evals);
-        if (ctx.error) std::rethrow_exception(ctx.error);
-        const int nres = std::min(res.iterations, max_iter);
-        const int nstep = (res.status == BANDSOLVER_OK || res.status == BANDSOLVER_NOT_CONVERGED) ? nres
-                                                                                                    : std::max(nres - 1, 0);
-        r["status"] = res.status;
-        r["iterations"] = res.iterations;
-        r["converged"] = res.converged != 0;
-        r["fail_node"] = res.fail_node > 0 ? res.fail_node - 1 : -1;
-        r["update_norm"] = std::vector<double>(hu.begin(), hu.begin() + nstep);
-        r["step_norm"] = std::vector<double>(hs.begin(), hs.begin() + nstep);
-        r["residual_norm"] = std::vector<double>(hr.begin(), hr.begin() + nres);
-        r["residual_evaluations"] = evals;
-        r["jacobian_evaluations"] = res.jacobian_evaluations;
-        r["factorizations"] = res.factorizations;
+        const bandsolver_newton_options fo = to_fortran(o);
+        const bandsolver_fd_options ffd{fd.rel_step, fd.typical};
+        FortranNewtonResult fr(o.max_iter);
+        Callbacks ctx{nullptr, &residual, nullptr};
+        bandsolver_f_newton_fd(n, nj, residual_trampoline, &ctx, c.mutable_data(), &fo, &ffd, &fr.res,
+                               fr.update.data(), fr.step.data(), fr.residual.data(), nullptr);
+        ctx.rethrow();
+        res = fr.to_cpp();
     } else {
         throw std::invalid_argument("backend must be 'cpp' or 'fortran'");
     }
+    py::dict r = to_dict(res);
     r["c"] = c;
     return r;
 }
@@ -370,11 +360,11 @@ py::dict check_jacobian(int n, int nj, const py::function& fill, const Arr& c, d
         for (int b = 0; b < 5; ++b)
             r[names[b]] = mismatch(ms[b]->error, ms[b]->node, ms[b]->row, ms[b]->col, ms[b]->user, ms[b]->fd);
     } else if (backend == "fortran") {
-        FortranCtx ctx{&fill, nullptr};
+        Callbacks ctx{&fill, nullptr, nullptr};
         bandsolver_fd_options fo{o.rel_step, o.typical};
         bandsolver_jacobian_check chk;
-        int st = bandsolver_f_check_jacobian(n, nj, fortran_trampoline, &ctx, c.data(), &fo, &chk);
-        if (ctx.error) std::rethrow_exception(ctx.error);
+        int st = bandsolver_f_check_jacobian(n, nj, fill_trampoline, &ctx, c.data(), &fo, &chk);
+        ctx.rethrow();
         if (st != 0) throw std::runtime_error("bandsolver_f_check_jacobian failed with status " + std::to_string(st));
         const char* names[5] = {"A", "B", "D", "X", "Y"};
         const bandsolver_jacobian_mismatch* ms[5] = {&chk.A, &chk.B, &chk.D, &chk.X, &chk.Y};
@@ -387,12 +377,6 @@ py::dict check_jacobian(int n, int nj, const py::function& fill, const Arr& c, d
 }
 
 // ---- DAE integration (C++ core) -------------------------------------------------------
-Arr state_array(int n, int nj, const double* src) {
-    Arr a({static_cast<py::ssize_t>(nj), static_cast<py::ssize_t>(n)});
-    std::copy(src, src + static_cast<std::size_t>(n) * nj, a.mutable_data());
-    return a;
-}
-
 py::dict integrate(int n, int nj, const py::function& residual, const std::optional<py::function>& jacobian,
                    double t0, const Arr& c0, const std::optional<Arr>& cdot0, const std::vector<double>& t_out,
                    const std::optional<py::array_t<bool, py::array::c_style | py::array::forcecast>>& algebraic,
@@ -489,7 +473,7 @@ public:
         } else if (backend == "fortran") {
             int fnode = 0;
             status_ = bandsolver_f_factor(n, nj, A.data(), B.data(), D.data(), xp, yp, &handle_, &fnode);
-            fail_node_ = fnode > 0 ? fnode - 1 : -1;
+            fail_node_ = to_zero_based(fnode);
         } else {
             throw std::invalid_argument("backend must be 'cpp' or 'fortran'");
         }
@@ -530,12 +514,9 @@ private:
 PYBIND11_MODULE(_core, m) {
     m.doc() = "Native backends for bandsolver (C++ core and Fortran library via C ABI).";
     m.def("solve", &solve, py::arg("n"), py::arg("nj"), py::arg("A"), py::arg("B"), py::arg("D"), py::arg("G"),
-          py::arg("X"), py::arg("Y"), py::arg("pivot"), py::arg("backend"), py::arg("kernel") = 0,
-          py::arg("singular") = 0);
-    m.def("newton", &newton, py::arg("n"), py::arg("nj"), py::arg("fill"), py::arg("c0"), py::arg("rtol"),
-          py::arg("atol"), py::arg("damping"), py::arg("max_iter"), py::arg("pivot"), py::arg("require_convergence"),
-          py::arg("backend"), py::arg("kernel") = 0, py::arg("jacobian_reuse") = false,
-          py::arg("reuse_max_iter") = 5, py::arg("reuse_contraction") = 0.5, py::arg("residual") = py::none());
+          py::arg("X"), py::arg("Y"), py::arg("pivot"), py::arg("backend"), py::arg("singular") = 0);
+    m.def("newton", &newton, py::arg("n"), py::arg("nj"), py::arg("fill"), py::arg("c0"), py::arg("options"),
+          py::arg("backend"), py::arg("residual"));
     py::class_<PyFactorization>(m, "Factorization")
         .def(py::init<int, int, const Arr&, const Arr&, const Arr&, const std::optional<Arr>&,
                       const std::optional<Arr>&, const std::string&>(),
@@ -551,10 +532,8 @@ PYBIND11_MODULE(_core, m) {
           py::arg("t0"), py::arg("c0"), py::arg("cdot0"), py::arg("t_out"), py::arg("algebraic"), py::arg("options"));
     m.def("fd_jacobian", &fd_jacobian, py::arg("n"), py::arg("nj"), py::arg("residual"), py::arg("c"),
           py::arg("rel_step"), py::arg("typical"), py::arg("backend"));
-    m.def("newton_fd", &newton_fd, py::arg("n"), py::arg("nj"), py::arg("residual"), py::arg("c0"), py::arg("rtol"),
-          py::arg("atol"), py::arg("damping"), py::arg("max_iter"), py::arg("pivot"), py::arg("require_convergence"),
-          py::arg("rel_step"), py::arg("typical"), py::arg("backend"), py::arg("kernel") = 0,
-          py::arg("jacobian_reuse") = false, py::arg("reuse_max_iter") = 5, py::arg("reuse_contraction") = 0.5);
+    m.def("newton_fd", &newton_fd, py::arg("n"), py::arg("nj"), py::arg("residual"), py::arg("c0"),
+          py::arg("options"), py::arg("rel_step"), py::arg("typical"), py::arg("backend"));
     m.def("check_jacobian", &check_jacobian, py::arg("n"), py::arg("nj"), py::arg("fill"), py::arg("c"),
           py::arg("rel_step"), py::arg("typical"), py::arg("backend"));
 }

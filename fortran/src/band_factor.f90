@@ -7,7 +7,8 @@
 module bandsolver_factor
     use, intrinsic :: iso_fortran_env, only: dp => real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-    use bandsolver_kernel, only: BAND_OK, BAND_SINGULAR, BAND_INVALID_ARGUMENT, BAND_NON_FINITE
+    use bandsolver_kernel, only: BAND_OK, BAND_SINGULAR, BAND_INVALID_ARGUMENT, BAND_NON_FINITE, &
+                                 gemm_add, gemv_add, gemv_sub
     implicit none
     private
 
@@ -154,26 +155,13 @@ contains
         f%status = BAND_OK
     end subroutine band_factor
 
-    !> C += A B (column-major, inner loop down columns).
-    pure subroutine gemm_add(n, A, B, C)
-        integer, intent(in) :: n
-        real(dp), intent(in) :: A(n,n), B(n,n)
-        real(dp), intent(inout) :: C(n,n)
-        integer :: k, l
-        do k = 1, n
-            do l = 1, n
-                C(:,k) = C(:,k) + A(:,l)*B(l,k)
-            end do
-        end do
-    end subroutine gemm_add
-
     subroutine band_factor_solve(f, G, dc, status)
         type(band_factorization), intent(in) :: f
         real(dp), intent(in) :: G(:,:)
         real(dp), intent(out) :: dc(:,:)
         integer, intent(out) :: status
         real(dp) :: rhs(f%n)
-        integer :: n, nj, j, l
+        integer :: n, nj, j
 
         status = f%status
         if (status /= BAND_OK) return
@@ -187,24 +175,14 @@ contains
         call lu_solve(n, f%lu(:,:,1), f%perm(:,1), G(:,1), dc(:,1))
         do j = 2, nj
             rhs = G(:,j)
-            if (j == nj) then
-                do l = 1, n
-                    rhs = rhs - f%Y(:,l)*dc(l,nj-2)
-                end do
-            end if
-            do l = 1, n
-                rhs = rhs - f%Aeff(:,l,j)*dc(l,j-1)
-            end do
+            if (j == nj) call gemv_sub(n, f%Y, dc(:,nj-2), rhs)
+            call gemv_sub(n, f%Aeff(:,:,j), dc(:,j-1), rhs)
             call lu_solve(n, f%lu(:,:,j), f%perm(:,j), rhs, dc(:,j))
         end do
         do j = nj - 1, 1, -1
-            do l = 1, n
-                dc(:,j) = dc(:,j) + f%E(:,l,j)*dc(l,j+1)
-            end do
+            call gemv_add(n, f%E(:,:,j), dc(:,j+1), dc(:,j))
         end do
-        do l = 1, n
-            dc(:,1) = dc(:,1) + f%Xp(:,l)*dc(l,3)
-        end do
+        call gemv_add(n, f%Xp, dc(:,3), dc(:,1))
         status = merge(BAND_OK, BAND_NON_FINITE, all(ieee_is_finite(dc)))
     end subroutine band_factor_solve
 

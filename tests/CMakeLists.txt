@@ -7,7 +7,7 @@ function(band_fortran_test name)
 endfunction()
 
 band_fortran_test(test_kernel bandsolver_f)
-band_fortran_test(test_kernel_fast bandsolver_f)
+band_fortran_test(test_kernel_reference bandsolver_f)
 band_fortran_test(test_factor bandsolver_f)
 
 if(EXISTS "${BANDSOLVER_LEGACY_DIR}/ZnMn02_v8_MATINV_BAND_L1983-2100.f95")

@@ -78,7 +78,7 @@ int main() {
     std::vector<double> cf(nj, 0.0), hu(50), hs(50), hr(50);
     bandsolver_newton_options fo; bandsolver_newton_result fr;
     bandsolver_f_default_options(&fo);
-    int st = bandsolver_f_newton(1, nj, fill_bvp, &nl, cf.data(), &fo, &fr, hu.data(), hs.data(), hr.data());
+    int st = bandsolver_f_newton(1, nj, fill_bvp, nullptr, &nl, cf.data(), &fo, &fr, hu.data(), hs.data(), hr.data());
     double d = 0;
     for (int j = 0; j < nj; ++j) d = std::max(d, std::abs(c[j] - cf[j]));
     bool hist_same = fr.iterations == r.iterations;

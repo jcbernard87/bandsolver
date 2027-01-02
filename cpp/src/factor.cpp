@@ -5,15 +5,11 @@
 #include <limits>
 #include <string>
 
+#include "blocks.hpp"
+
 namespace bandsolver {
 
 namespace {
-
-bool finite(const double* p, std::size_t count) {
-    for (std::size_t i = 0; i < count; ++i)
-        if (!std::isfinite(p[i])) return false;
-    return true;
-}
 
 // In-place LU with row partial pivoting of an n x n row-major block. Same singularity rule as
 // the one-shot solver: a pivot with |p| <= n*eps*max|block| is singular.
@@ -55,23 +51,14 @@ void lu_solve(int n, const double* lu, const int* perm, const double* b, double*
     }
 }
 
-// out = -(LU)^{-1} M for an n x n row-major M (column by column).
-void lu_solve_neg_matrix(int n, const double* lu, const int* perm, const double* M, double* out) {
-    std::vector<double> col(n), x(n);
+// out = -(LU)^{-1} M for an n x n row-major M (column by column). work holds 2n values.
+void lu_solve_neg_matrix(int n, const double* lu, const int* perm, const double* M, double* out, double* work) {
+    double *col = work, *x = work + n;
     for (int c = 0; c < n; ++c) {
         for (int i = 0; i < n; ++i) col[i] = M[i * n + c];
-        lu_solve(n, lu, perm, col.data(), x.data());
+        lu_solve(n, lu, perm, col, x);
         for (int i = 0; i < n; ++i) out[i * n + c] = -x[i];
     }
-}
-
-// C += A * B for n x n row-major blocks.
-void gemm_add(int n, const double* A, const double* B, double* C) {
-    for (int i = 0; i < n; ++i)
-        for (int l = 0; l < n; ++l) {
-            const double a = A[i * n + l];
-            for (int k = 0; k < n; ++k) C[i * n + k] += a * B[l * n + k];
-        }
 }
 
 }  // namespace
@@ -81,8 +68,8 @@ Factorization factor(const SystemView& s) {
     const int n = s.n, nj = s.nj;
     if (n < 1 || nj < 3 || !s.A || !s.B || !s.D) return f;   // status invalid_argument
     const std::size_t nn = static_cast<std::size_t>(n) * n, nb = nn * nj;
-    if (!finite(s.A, nb) || !finite(s.B, nb) || !finite(s.D, nb) || (s.X && !finite(s.X, nn)) ||
-        (s.Y && !finite(s.Y, nn))) {
+    if (!all_finite(s.A, nb) || !all_finite(s.B, nb) || !all_finite(s.D, nb) || (s.X && !all_finite(s.X, nn)) ||
+        (s.Y && !all_finite(s.Y, nn))) {
         f.status_ = Status::non_finite;
         return f;
     }
@@ -101,14 +88,15 @@ Factorization factor(const SystemView& s) {
         return f;
     };
 
+    std::vector<double> Dm(nn), work(static_cast<std::size_t>(2) * n);
+
     // Node 0: LU(B_0); E_0 = -B_0^{-1} D_0; X' = -B_0^{-1} X.
     std::copy(blk(s.B, 0), blk(s.B, 0) + nn, mblk(f.lu_, 0));
     if (!lu_factor(n, mblk(f.lu_, 0), f.perm_.data(), rel)) return fail(0);
     f.min_rel_pivot_ = std::min(f.min_rel_pivot_, rel);
-    lu_solve_neg_matrix(n, mblk(f.lu_, 0), f.perm_.data(), blk(s.D, 0), mblk(f.E_, 0));
-    if (s.X) lu_solve_neg_matrix(n, mblk(f.lu_, 0), f.perm_.data(), s.X, f.Xp_.data());
+    lu_solve_neg_matrix(n, mblk(f.lu_, 0), f.perm_.data(), blk(s.D, 0), mblk(f.E_, 0), work.data());
+    if (s.X) lu_solve_neg_matrix(n, mblk(f.lu_, 0), f.perm_.data(), s.X, f.Xp_.data(), work.data());
 
-    std::vector<double> Dm(nn);
     for (int j = 1; j < nj; ++j) {
         double* Aj = mblk(f.Aeff_, j);
         double* Bh = mblk(f.lu_, j);
@@ -124,7 +112,8 @@ Factorization factor(const SystemView& s) {
         if (!lu_factor(n, Bh, f.perm_.data() + static_cast<std::size_t>(n) * j, rel)) return fail(j);
         f.min_rel_pivot_ = std::min(f.min_rel_pivot_, rel);
         if (j < nj - 1)
-            lu_solve_neg_matrix(n, Bh, f.perm_.data() + static_cast<std::size_t>(n) * j, Dm.data(), mblk(f.E_, j));
+            lu_solve_neg_matrix(n, Bh, f.perm_.data() + static_cast<std::size_t>(n) * j, Dm.data(), mblk(f.E_, j),
+                                work.data());
     }
     f.status_ = Status::ok;
     return f;
@@ -144,7 +133,7 @@ SolveInfo Factorization::solve(const double* G, double* dc) const {
         info.status = Status::invalid_argument;
         return info;
     }
-    if (!finite(G, nv)) {
+    if (!all_finite(G, nv)) {
         std::fill(dc, dc + nv, 0.0);
         info.status = Status::non_finite;
         return info;
@@ -154,29 +143,18 @@ SolveInfo Factorization::solve(const double* G, double* dc) const {
     lu_solve(n, lu_.data(), perm_.data(), G, dc);
     for (int j = 1; j < nj; ++j) {
         std::copy(G + static_cast<std::size_t>(j) * n, G + static_cast<std::size_t>(j) * n + n, g.begin());
-        if (j == nj - 1) {
-            const double* e2 = dc + static_cast<std::size_t>(j - 2) * n;
-            for (int i = 0; i < n; ++i)
-                for (int l = 0; l < n; ++l) g[i] -= Y_[i * n + l] * e2[l];
-        }
-        const double* A = Aeff_.data() + nn * j;
-        const double* e1 = dc + static_cast<std::size_t>(j - 1) * n;
-        for (int i = 0; i < n; ++i)
-            for (int l = 0; l < n; ++l) g[i] -= A[i * n + l] * e1[l];
+        if (j == nj - 1) gemv_sub(n, Y_.data(), dc + static_cast<std::size_t>(j - 2) * n, g.data());
+        gemv_sub(n, Aeff_.data() + nn * j, dc + static_cast<std::size_t>(j - 1) * n, g.data());
         lu_solve(n, lu_.data() + nn * j, perm_.data() + static_cast<std::size_t>(n) * j, g.data(),
                  dc + static_cast<std::size_t>(j) * n);
     }
     // Back substitution: dc_j = E_j dc_{j+1} + e_j, then dc_0 += X' dc_2.
     for (int j = nj - 2; j >= 0; --j) {
-        const double* E = E_.data() + nn * j;
         double* x = dc + static_cast<std::size_t>(j) * n;
-        const double* xn = x + n;
-        for (int i = 0; i < n; ++i)
-            for (int l = 0; l < n; ++l) x[i] += E[i * n + l] * xn[l];
+        gemv_add(n, E_.data() + nn * j, x + n, x);
     }
-    for (int i = 0; i < n; ++i)
-        for (int l = 0; l < n; ++l) dc[i] += Xp_[i * n + l] * dc[2 * n + l];
-    info.status = finite(dc, nv) ? Status::ok : Status::non_finite;
+    gemv_add(n, Xp_.data(), dc + static_cast<std::size_t>(2) * n, dc);
+    info.status = all_finite(dc, nv) ? Status::ok : Status::non_finite;
     return info;
 }
 

@@ -65,8 +65,9 @@ int main() {
                     all_ok = all_ok && info.status == Status::ok;
                     berr = std::max(berr, backward_error(s, dc));
                     int fnode; double mrp;
+                    const bandsolver_solve_options o{static_cast<int>(p), BANDSOLVER_SINGULAR_RELATIVE};
                     int st = bandsolver_f_solve(n, nj, s.A().data(), s.B().data(), s.D().data(), s.G().data(),
-                                                s.X().data(), s.Y().data(), static_cast<int>(p), df.data(), &fnode, &mrp);
+                                                s.X().data(), s.Y().data(), &o, df.data(), &fnode, &mrp);
                     all_ok = all_ok && st == 0;
                     double scale = 0, d = 0;
                     for (int i = 0; i < n * nj; ++i) {
@@ -127,8 +128,9 @@ int main() {
         check(info.status == Status::ok && backward_error(s, dc) < 1e-13, "nearly singular block: exact rule solves");
         std::vector<double> df(12);
         int fnode; double mrp;
-        int st = bandsolver_f_solve_ex(2, 6, s.A().data(), s.B().data(), s.D().data(), s.G().data(), nullptr, nullptr,
-                                       static_cast<int>(p), 0, 1, df.data(), &fnode, &mrp);
+        const bandsolver_solve_options o{static_cast<int>(p), BANDSOLVER_SINGULAR_EXACT};
+        int st = bandsolver_f_solve(2, 6, s.A().data(), s.B().data(), s.D().data(), s.G().data(), nullptr, nullptr, &o,
+                                    df.data(), &fnode, &mrp);
         check(st == 0 && df == dc, "nearly singular block: C++ and Fortran exact rule bit-identical");
         s.B(0, 1, 1) = 1;
         check(solve(s.view(), dc.data(), p, Singular::exact).status == Status::singular,

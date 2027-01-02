@@ -70,8 +70,8 @@ struct SolveInfo {
 
 // Solve K dc = G. dc must hold n*nj values. Inputs are not modified. Errors are reported
 // through SolveInfo::status; only std::bad_alloc (workspace allocation) can propagate.
-SolveInfo solve(const SystemView& sys, double* dc, Pivot pivot = Pivot::partial);
-SolveInfo solve(const SystemView& sys, double* dc, Pivot pivot, Singular singular);
+SolveInfo solve(const SystemView& sys, double* dc, Pivot pivot = Pivot::partial,
+                Singular singular = Singular::relative);
 
 // Owning, zero-initialized storage for one system, with element accessors.
 class BlockSystem {
@@ -107,8 +107,8 @@ private:
 };
 
 // Throwing convenience: returns dc (size n*nj) or throws bandsolver::Error.
-std::vector<double> solve(const BlockSystem& sys, Pivot pivot = Pivot::partial);
-std::vector<double> solve(const BlockSystem& sys, Pivot pivot, Singular singular);
+std::vector<double> solve(const BlockSystem& sys, Pivot pivot = Pivot::partial,
+                          Singular singular = Singular::relative);
 
 }  // namespace bandsolver
 

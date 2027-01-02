@@ -9,9 +9,13 @@ module bandsolver_capi
     implicit none
     private
 
+    type, bind(c) :: c_solve_options
+        integer(c_int) :: pivot, singular
+    end type c_solve_options
+
     type, bind(c) :: c_newton_options
         real(c_double) :: rtol, atol, damping
-        integer(c_int) :: max_iter, pivot, require_convergence, kernel
+        integer(c_int) :: max_iter, pivot, require_convergence
         integer(c_int) :: jacobian_reuse, reuse_max_iter
         real(c_double) :: reuse_contraction
     end type c_newton_options
@@ -87,76 +91,55 @@ contains
         end do
     end subroutine to_fortran_blocks
 
+    !> Fortran copy of an optional C block (X or Y); zero if the pointer is null.
+    function optional_block(n, p) result(M)
+        integer, intent(in) :: n
+        type(c_ptr), intent(in) :: p
+        real(c_double) :: M(n,n)
+        real(c_double), pointer :: Mt(:,:)
+        M = 0
+        if (.not. c_associated(p)) return
+        call c_f_pointer(p, Mt, [n, n])
+        M = transpose(Mt)
+    end function optional_block
+
     subroutine bandsolver_f_default_options(opts) bind(c, name='bandsolver_f_default_options')
         type(c_newton_options), intent(out) :: opts
         type(newton_options) :: d
-        opts = c_newton_options(d%rtol, d%atol, d%damping, d%max_iter, d%pivot, 1, d%kernel, 0, d%reuse_max_iter, &
-                                d%reuse_contraction)
+        opts = c_newton_options(d%rtol, d%atol, d%damping, d%max_iter, d%pivot, 1, 0, d%reuse_max_iter, d%reuse_contraction)
     end subroutine bandsolver_f_default_options
 
-    integer(c_int) function bandsolver_f_solve(n, nj, A, B, D, G, X, Y, pivot, dc, fail_node, &
-            min_rel_pivot) bind(c, name='bandsolver_f_solve') result(status)
-        integer(c_int), value :: n, nj, pivot
+    integer(c_int) function bandsolver_f_solve(n, nj, A, B, D, G, X, Y, opts, dc, fail_node, min_rel_pivot) &
+            bind(c, name='bandsolver_f_solve') result(status)
+        integer(c_int), value :: n, nj
         real(c_double), intent(in) :: A(*), B(*), D(*), G(*)
-        type(c_ptr), value :: X, Y
+        type(c_ptr), value :: X, Y, opts
         real(c_double), intent(out) :: dc(*)
         integer(c_int), intent(out) :: fail_node
         real(c_double), intent(out) :: min_rel_pivot
-        status = bandsolver_f_solve_kernel(n, nj, A, B, D, G, X, Y, pivot, int(KERNEL_FAST, c_int), dc, &
-                                           fail_node, min_rel_pivot)
-    end function bandsolver_f_solve
-
-    integer(c_int) function bandsolver_f_solve_kernel(n, nj, A, B, D, G, X, Y, pivot, kernel, dc, fail_node, &
-            min_rel_pivot) bind(c, name='bandsolver_f_solve_kernel') result(status)
-        integer(c_int), value :: n, nj, pivot, kernel
-        real(c_double), intent(in) :: A(*), B(*), D(*), G(*)
-        type(c_ptr), value :: X, Y
-        real(c_double), intent(out) :: dc(*)
-        integer(c_int), intent(out) :: fail_node
-        real(c_double), intent(out) :: min_rel_pivot
-        status = bandsolver_f_solve_ex(n, nj, A, B, D, G, X, Y, pivot, kernel, int(SINGULAR_RELATIVE, c_int), &
-                                       dc, fail_node, min_rel_pivot)
-    end function bandsolver_f_solve_kernel
-
-    !> Solve with every option: pivot, kernel and singular (SINGULAR_RELATIVE or SINGULAR_EXACT).
-    integer(c_int) function bandsolver_f_solve_ex(n, nj, A, B, D, G, X, Y, pivot, kernel, singular, dc, &
-            fail_node, min_rel_pivot) bind(c, name='bandsolver_f_solve_ex') result(status)
-        integer(c_int), value :: n, nj, pivot, kernel, singular
-        real(c_double), intent(in) :: A(*), B(*), D(*), G(*)
-        type(c_ptr), value :: X, Y
-        real(c_double), intent(out) :: dc(*)
-        integer(c_int), intent(out) :: fail_node
-        real(c_double), intent(out) :: min_rel_pivot
-        real(c_double), allocatable :: Af(:,:,:), Bf(:,:,:), Df(:,:,:)
-        real(c_double), pointer :: Xp(:,:), Yp(:,:)
-        real(c_double), allocatable :: dcf(:,:)
-        real(c_double) :: Xf(max(n,1),max(n,1)), Yf(max(n,1),max(n,1))
-        integer :: fnode
+        real(c_double), allocatable :: Af(:,:,:), Bf(:,:,:), Df(:,:,:), dcf(:,:)
+        type(c_solve_options) :: o
+        type(c_solve_options), pointer :: po
 
         fail_node = 0
         min_rel_pivot = 0
-        if (n < 1 .or. nj < 3) then
-            status = BAND_INVALID_ARGUMENT
-            return
+        status = BAND_INVALID_ARGUMENT
+        if (n < 1 .or. nj < 3) return
+        o = c_solve_options(PIVOT_PARTIAL, SINGULAR_RELATIVE)
+        if (c_associated(opts)) then
+            call c_f_pointer(opts, po)
+            o = po
         end if
-        allocate(Af(n,n,nj), Bf(n,n,nj), Df(n,n,nj))
+        allocate(Af(n,n,nj), Bf(n,n,nj), Df(n,n,nj), dcf(n,nj))
         call to_fortran_blocks(n, nj, A(1:n*n*nj), Af)
         call to_fortran_blocks(n, nj, B(1:n*n*nj), Bf)
         call to_fortran_blocks(n, nj, D(1:n*n*nj), Df)
-        Xf = 0; Yf = 0
-        if (c_associated(X)) then
-            call c_f_pointer(X, Xp, [n, n]); Xf = transpose(Xp)
-        end if
-        if (c_associated(Y)) then
-            call c_f_pointer(Y, Yp, [n, n]); Yf = transpose(Yp)
-        end if
-        allocate(dcf(n,nj))
-        call band_solve(n, nj, Af, Bf, Df, reshape(G(1:n*nj), [n, nj]), dcf, status, &
-                        X=Xf, Y=Yf, pivot=pivot, fail_node=fnode, min_rel_pivot=min_rel_pivot, kernel=kernel, &
-                        singular=singular)
+        dcf = 0     ! band_solve leaves it alone when it rejects an option
+        call band_solve(n, nj, Af, Bf, Df, reshape(G(1:n*nj), [n, nj]), dcf, status, X=optional_block(n, X), &
+                        Y=optional_block(n, Y), pivot=o%pivot, fail_node=fail_node, min_rel_pivot=min_rel_pivot, &
+                        singular=o%singular)
         dc(1:n*nj) = reshape(dcf, [n*nj])
-        fail_node = fnode
-    end function bandsolver_f_solve_ex
+    end function bandsolver_f_solve
 
     subroutine c_problem_fill(self, n, nj, c, A, B, D, G, X, Y, ierr)
         class(c_problem), intent(inout) :: self
@@ -193,21 +176,34 @@ contains
         if (ierr /= 0) ierr = 1     ! a user code must not be read as RESIDUAL_NOT_PROVIDED
     end subroutine c_problem_residual
 
-    integer(c_int) function bandsolver_f_newton(n, nj, fill, ctx, c, opts, res, update_history, &
-            step_history, residual_history) bind(c, name='bandsolver_f_newton') result(status)
-        integer(c_int), value :: n, nj
-        type(c_funptr), value :: fill
-        type(c_ptr), value :: ctx
-        real(c_double), intent(inout) :: c(*)
-        type(c_newton_options), intent(in) :: opts
-        type(c_newton_result), intent(out) :: res
-        type(c_ptr), value :: update_history, step_history, residual_history
-        status = bandsolver_f_newton_ex(n, nj, fill, c_null_funptr, ctx, c, opts, res, update_history, &
-                                        step_history, residual_history)
-    end function bandsolver_f_newton
+    type(newton_options) function to_newton_options(o)
+        type(c_newton_options), intent(in) :: o
+        to_newton_options = newton_options(o%rtol, o%atol, o%damping, o%max_iter, o%pivot, o%require_convergence /= 0, &
+                                           o%jacobian_reuse /= 0, o%reuse_max_iter, o%reuse_contraction)
+    end function to_newton_options
 
-    integer(c_int) function bandsolver_f_newton_ex(n, nj, fill, residual, ctx, c, opts, res, update_history, &
-            step_history, residual_history) bind(c, name='bandsolver_f_newton_ex') result(status)
+    !> Copies a result to its C form; histories may be null pointers.
+    subroutine return_result(fr, res, update_history, step_history, residual_history)
+        type(newton_result), intent(in) :: fr
+        type(c_newton_result), intent(out) :: res
+        type(c_ptr), intent(in) :: update_history, step_history, residual_history
+        res = c_newton_result(fr%status, fr%iterations, merge(1, 0, fr%converged), fr%fail_node, last(fr%update_norm), &
+                              last(fr%step_norm), last(fr%residual_norm), fr%jacobian_evaluations, &
+                              fr%factorizations, fr%residual_evaluations)
+        call copy_history(fr%update_norm, update_history)
+        call copy_history(fr%step_norm, step_history)
+        call copy_history(fr%residual_norm, residual_history)
+    end subroutine return_result
+
+    !> The last entry of a history, 0 if it is empty.
+    pure real(c_double) function last(h)
+        real(c_double), intent(in) :: h(:)
+        last = 0
+        if (size(h) > 0) last = h(size(h))
+    end function last
+
+    integer(c_int) function bandsolver_f_newton(n, nj, fill, residual, ctx, c, opts, res, update_history, &
+            step_history, residual_history) bind(c, name='bandsolver_f_newton') result(status)
         integer(c_int), value :: n, nj
         type(c_funptr), value :: fill, residual
         type(c_ptr), value :: ctx
@@ -216,7 +212,6 @@ contains
         type(c_newton_result), intent(out) :: res
         type(c_ptr), value :: update_history, step_history, residual_history
         type(c_problem) :: prob
-        type(newton_options) :: fo
         type(newton_result) :: fr
         real(c_double), pointer :: cf(:,:)
 
@@ -227,27 +222,11 @@ contains
         prob%cres = residual
         prob%ctx = ctx
         allocate(prob%At(n,n,nj), prob%Bt(n,n,nj), prob%Dt(n,n,nj), prob%Xt(n,n), prob%Yt(n,n))
-        fo = newton_options(opts%rtol, opts%atol, opts%damping, opts%max_iter, opts%pivot, &
-                            opts%require_convergence /= 0, opts%kernel, opts%jacobian_reuse /= 0, &
-                            opts%reuse_max_iter, opts%reuse_contraction)
         cf(1:n,1:nj) => c(1:n*nj)
-        call band_newton(prob, n, nj, cf, fo, fr)
-
+        call band_newton(prob, n, nj, cf, to_newton_options(opts), fr)
         status = fr%status
-        res%status = fr%status
-        res%iterations = fr%iterations
-        res%converged = merge(1, 0, fr%converged)
-        res%fail_node = fr%fail_node
-        res%jacobian_evaluations = fr%jacobian_evaluations
-        res%factorizations = fr%factorizations
-        res%residual_evaluations = fr%residual_evaluations
-        if (size(fr%update_norm) > 0) res%update_norm = fr%update_norm(size(fr%update_norm))
-        if (size(fr%step_norm) > 0) res%step_norm = fr%step_norm(size(fr%step_norm))
-        if (size(fr%residual_norm) > 0) res%residual_norm = fr%residual_norm(size(fr%residual_norm))
-        call copy_history(fr%update_norm, update_history)
-        call copy_history(fr%step_norm, step_history)
-        call copy_history(fr%residual_norm, residual_history)
-    end function bandsolver_f_newton_ex
+        call return_result(fr, res, update_history, step_history, residual_history)
+    end function bandsolver_f_newton
 
     subroutine copy_history(h, dst)
         real(c_double), intent(in) :: h(:)
@@ -327,7 +306,6 @@ contains
         type(c_newton_options), intent(in) :: opts
         type(c_newton_result), intent(out) :: res
         type(c_residual_problem), target :: prob
-        type(newton_options) :: fo
         type(newton_result) :: fr
         real(c_double), pointer :: cf(:,:)
         integer(c_long), pointer :: ev
@@ -337,26 +315,10 @@ contains
         if (n < 1 .or. nj < 3 .or. .not. c_associated(residual)) return
         prob%cres = residual
         prob%ctx = ctx
-        fo = newton_options(opts%rtol, opts%atol, opts%damping, opts%max_iter, opts%pivot, &
-                            opts%require_convergence /= 0, opts%kernel, opts%jacobian_reuse /= 0, &
-                            opts%reuse_max_iter, opts%reuse_contraction)
         cf(1:n,1:nj) => c(1:n*nj)
-        call band_newton_fd(prob, n, nj, cf, fo, fr, get_fd_options(fd_opts))
-
+        call band_newton_fd(prob, n, nj, cf, to_newton_options(opts), fr, get_fd_options(fd_opts))
         status = fr%status
-        res%status = fr%status
-        res%iterations = fr%iterations
-        res%converged = merge(1, 0, fr%converged)
-        res%fail_node = fr%fail_node
-        res%jacobian_evaluations = fr%jacobian_evaluations
-        res%factorizations = fr%factorizations
-        res%residual_evaluations = fr%residual_evaluations
-        if (size(fr%update_norm) > 0) res%update_norm = fr%update_norm(size(fr%update_norm))
-        if (size(fr%step_norm) > 0) res%step_norm = fr%step_norm(size(fr%step_norm))
-        if (size(fr%residual_norm) > 0) res%residual_norm = fr%residual_norm(size(fr%residual_norm))
-        call copy_history(fr%update_norm, update_history)
-        call copy_history(fr%step_norm, step_history)
-        call copy_history(fr%residual_norm, residual_history)
+        call return_result(fr, res, update_history, step_history, residual_history)
         if (c_associated(evaluations)) then
             call c_f_pointer(evaluations, ev)
             ev = fr%residual_evaluations
@@ -401,8 +363,6 @@ contains
         integer(c_int), intent(out) :: fail_node
         type(band_factorization), pointer :: f
         real(c_double), allocatable :: Af(:,:,:), Bf(:,:,:), Df(:,:,:)
-        real(c_double), pointer :: Xp(:,:), Yp(:,:)
-        real(c_double) :: Xf(max(n,1),max(n,1)), Yf(max(n,1),max(n,1))
 
         handle = c_null_ptr
         fail_node = 0
@@ -412,15 +372,8 @@ contains
         call to_fortran_blocks(n, nj, A(1:n*n*nj), Af)
         call to_fortran_blocks(n, nj, B(1:n*n*nj), Bf)
         call to_fortran_blocks(n, nj, D(1:n*n*nj), Df)
-        Xf = 0; Yf = 0
-        if (c_associated(X)) then
-            call c_f_pointer(X, Xp, [n, n]); Xf = transpose(Xp)
-        end if
-        if (c_associated(Y)) then
-            call c_f_pointer(Y, Yp, [n, n]); Yf = transpose(Yp)
-        end if
         allocate(f)
-        call band_factor(n, nj, Af, Bf, Df, f, X=Xf, Y=Yf)
+        call band_factor(n, nj, Af, Bf, Df, f, X=optional_block(n, X), Y=optional_block(n, Y))
         status = f%status
         fail_node = f%fail_node
         handle = c_loc(f)

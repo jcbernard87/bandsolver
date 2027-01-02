@@ -15,6 +15,7 @@ Arrays: ``A, B, D`` have shape ``(nj, n, n)``; ``G`` and ``dc`` have shape ``(nj
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -47,7 +48,6 @@ __all__ = [
 
 BACKENDS = ("cpp", "fortran")
 _PIVOTS = {"partial": 0, "legacy": 1}
-_KERNELS = {"fast": 0, "reference": 1}
 
 _OK, _SINGULAR, _INVALID, _NOT_CONVERGED, _NON_FINITE, _CALLBACK = range(6)
 
@@ -163,11 +163,10 @@ def _singular_code(singular: str) -> int:
         raise ValueError(f"singular must be one of {tuple(_SINGULAR_RULES)}, got {singular!r}") from None
 
 
-def _kernel_code(kernel: str) -> int:
-    try:
-        return _KERNELS[kernel]
-    except KeyError:
-        raise ValueError(f"kernel must be one of {tuple(_KERNELS)}, got {kernel!r}") from None
+def _warn_kernel(kernel) -> None:
+    if kernel is not None:
+        warnings.warn("the kernel option has no effect and will be removed: the Fortran backend has one loop order "
+                      "now, with the same results", DeprecationWarning, stacklevel=3)
 
 
 def _as_blocks(a, name: str, shape=None) -> np.ndarray:
@@ -177,22 +176,8 @@ def _as_blocks(a, name: str, shape=None) -> np.ndarray:
     return arr
 
 
-def solve(A, B, D, G, X=None, Y=None, *, pivot: str = "partial", backend: str = "cpp",
-          kernel: str = "fast", singular: str = "relative") -> np.ndarray:
-    """Solve the block system and return ``dc`` with shape ``(nj, n)``.
-
-    ``kernel`` selects the Fortran loop organisation (``"fast"`` column-major, default, or
-    ``"reference"`` archival loops); both give bit-identical results. It only affects the
-    ``"fortran"`` backend.
-
-    ``singular`` sets when a pivot block counts as singular: ``"relative"`` (default) when a
-    pivot is at most n·eps·max|block|, ``"exact"`` only when it is exactly zero, as in the
-    archival MATINV. ``pivot="legacy", singular="exact"`` reproduces the archival kernel
-    even on nearly singular blocks, where it divides by a tiny pivot instead of stopping.
-
-    Raises :class:`SingularBlockError`, :class:`NonFiniteError` or ``ValueError``.
-    """
-    _check_backend(backend)
+def _check_system(A, B, D, X, Y):
+    """The blocks as contiguous arrays of the right shape, with the sizes: (n, nj, A, B, D, X, Y)."""
     B = _as_blocks(B, "B")
     if B.ndim != 3 or B.shape[1] != B.shape[2]:
         raise ValueError(f"B must have shape (nj, n, n), got {B.shape}")
@@ -201,11 +186,29 @@ def solve(A, B, D, G, X=None, Y=None, *, pivot: str = "partial", backend: str = 
         raise ValueError(f"need at least 3 nodes, got nj={nj}")
     A = _as_blocks(A, "A", (nj, n, n))
     D = _as_blocks(D, "D", (nj, n, n))
-    G = _as_blocks(G, "G", (nj, n))
     X = None if X is None else _as_blocks(X, "X", (n, n))
     Y = None if Y is None else _as_blocks(Y, "Y", (n, n))
-    dc, status, node, _ = _core.solve(n, nj, A, B, D, G, X, Y, _pivot_code(pivot), backend, _kernel_code(kernel),
-                                      _singular_code(singular))
+    return n, nj, A, B, D, X, Y
+
+
+def solve(A, B, D, G, X=None, Y=None, *, pivot: str = "partial", backend: str = "cpp",
+          kernel: Optional[str] = None, singular: str = "relative") -> np.ndarray:
+    """Solve the block system and return ``dc`` with shape ``(nj, n)``.
+
+    ``singular`` sets when a pivot block counts as singular: ``"relative"`` (default) when a
+    pivot is at most n·eps·max|block|, ``"exact"`` only when it is exactly zero, as in the
+    archival MATINV. ``pivot="legacy", singular="exact"`` reproduces the archival kernel
+    even on nearly singular blocks, where it divides by a tiny pivot instead of stopping.
+
+    ``kernel`` is deprecated and has no effect.
+
+    Raises :class:`SingularBlockError`, :class:`NonFiniteError` or ``ValueError``.
+    """
+    _check_backend(backend)
+    _warn_kernel(kernel)
+    n, nj, A, B, D, X, Y = _check_system(A, B, D, X, Y)
+    G = _as_blocks(G, "G", (nj, n))
+    dc, status, node, _ = _core.solve(n, nj, A, B, D, G, X, Y, _pivot_code(pivot), backend, _singular_code(singular))
     _raise_for(status, node, "solve")
     return dc
 
@@ -239,16 +242,7 @@ def factor(A, B, D, X=None, Y=None, *, backend: str = "cpp") -> Factorization:
     singular, :class:`NonFiniteError` for NaN/Inf blocks.
     """
     _check_backend(backend)
-    B = _as_blocks(B, "B")
-    if B.ndim != 3 or B.shape[1] != B.shape[2]:
-        raise ValueError(f"B must have shape (nj, n, n), got {B.shape}")
-    nj, n = B.shape[0], B.shape[1]
-    if nj < 3:
-        raise ValueError(f"need at least 3 nodes, got nj={nj}")
-    A = _as_blocks(A, "A", (nj, n, n))
-    D = _as_blocks(D, "D", (nj, n, n))
-    X = None if X is None else _as_blocks(X, "X", (n, n))
-    Y = None if Y is None else _as_blocks(Y, "Y", (n, n))
+    n, nj, A, B, D, X, Y = _check_system(A, B, D, X, Y)
     core = _core.Factorization(n, nj, A, B, D, X, Y, backend)
     _raise_for(core.status, core.fail_node, "factor")
     return Factorization(core, n, nj)
@@ -368,7 +362,7 @@ def newton(
     pivot: str = "partial",
     require_convergence: bool = True,
     backend: str = "cpp",
-    kernel: str = "fast",
+    kernel: Optional[str] = None,
     jacobian_reuse: bool = False,
     reuse_max_iter: int = 5,
     reuse_contraction: float = 0.5,
@@ -390,34 +384,38 @@ def newton(
     update, ``max |dc| / (atol + rtol |c|) <= 1``. ``max_iter=1`` with
     ``require_convergence=False`` reproduces the archival one-correction-per-step use.
 
+    ``kernel`` is deprecated and has no effect.
+
     Exceptions raised inside ``fill`` propagate unchanged. Raises
     :class:`NotConvergedError` (with ``.result``) when ``require_convergence`` is set
     and ``max_iter`` is exhausted.
     """
     _check_backend(backend)
-    c0 = np.ascontiguousarray(c0, dtype=np.float64)
-    if c0.ndim != 2:
-        raise ValueError(f"c0 must have shape (nj, n), got {c0.shape}")
+    _warn_kernel(kernel)
+    c0 = _state(c0, "c0")
     nj, n = c0.shape
-    if nj < 3 or n < 1:
-        raise ValueError(f"need nj >= 3 and n >= 1, got shape {c0.shape}")
+    options = _newton_options(rtol, atol, damping, max_iter, pivot, require_convergence, jacobian_reuse,
+                              reuse_max_iter, reuse_contraction)
+    r = _core.newton(n, nj, fill, c0, options, backend, residual)
+    return _newton_result(r, "newton")
+
+
+def _newton_options(rtol, atol, damping, max_iter, pivot, require_convergence, jacobian_reuse, reuse_max_iter,
+                    reuse_contraction) -> dict:
+    """Check the options shared by newton and newton_fd and collect them for the native code."""
     if not (0 < damping <= 1):
         raise ValueError("damping must be in (0, 1]")
     if rtol < 0 or atol < 0 or (rtol == 0 and atol == 0):
         raise ValueError("rtol and atol must be >= 0 and not both zero")
-    _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction)
-    r = _core.newton(n, nj, fill, c0, rtol, atol, damping, int(max_iter), _pivot_code(pivot),
-                     bool(require_convergence), backend, _kernel_code(kernel), bool(jacobian_reuse),
-                     int(reuse_max_iter), float(reuse_contraction), residual)
-    return _newton_result(r, "newton")
-
-
-def _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction):
     if int(reuse_max_iter) < 1 or not (reuse_contraction > 0):
         raise ValueError("reuse_max_iter must be >= 1 and reuse_contraction > 0")
     if jacobian_reuse and pivot == "legacy":
         raise ValueError("pivot='legacy' cannot be combined with jacobian_reuse: the reused factorization "
                          "always uses partial pivoting")
+    return dict(rtol=float(rtol), atol=float(atol), damping=float(damping), max_iter=int(max_iter),
+                pivot=_pivot_code(pivot), require_convergence=bool(require_convergence),
+                jacobian_reuse=bool(jacobian_reuse), reuse_max_iter=int(reuse_max_iter),
+                reuse_contraction=float(reuse_contraction))
 
 
 def _newton_result(r, what: str) -> NewtonResult:
@@ -487,7 +485,7 @@ def newton_fd(
     rel_step: float = _SQRT_EPS,
     typical: float = 1.0,
     backend: str = "cpp",
-    kernel: str = "fast",
+    kernel: Optional[str] = None,
     jacobian_reuse: bool = False,
     reuse_max_iter: int = 5,
     reuse_contraction: float = 0.5,
@@ -502,17 +500,13 @@ def newton_fd(
     (``(3n + 1)`` per iteration).
     """
     _check_backend(backend)
+    _warn_kernel(kernel)
     _check_fd(rel_step, typical)
     c0 = _state(c0, "c0")
     nj, n = c0.shape
-    if not (0 < damping <= 1):
-        raise ValueError("damping must be in (0, 1]")
-    if rtol < 0 or atol < 0 or (rtol == 0 and atol == 0):
-        raise ValueError("rtol and atol must be >= 0 and not both zero")
-    _check_reuse(jacobian_reuse, pivot, reuse_max_iter, reuse_contraction)
-    r = _core.newton_fd(n, nj, residual, c0, rtol, atol, damping, int(max_iter), _pivot_code(pivot),
-                        bool(require_convergence), rel_step, typical, backend, _kernel_code(kernel),
-                        bool(jacobian_reuse), int(reuse_max_iter), float(reuse_contraction))
+    options = _newton_options(rtol, atol, damping, max_iter, pivot, require_convergence, jacobian_reuse,
+                              reuse_max_iter, reuse_contraction)
+    r = _core.newton_fd(n, nj, residual, c0, options, rel_step, typical, backend)
     return _newton_result(r, "newton_fd")
 
 

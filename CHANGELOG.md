@@ -12,6 +12,13 @@
 ### Changed
 - **Legacy pivoting with Jacobian reuse is rejected.** The reused factorization always uses partial pivoting, so the option was silently ignored.
 - **Python callbacks:** an array of the right size but the wrong shape (for example a transposed one) raises `ValueError`. Flat arrays are still accepted.
+- **C interface (breaking): one function per operation.** Code that calls it must be adapted and recompiled:
+  - `bandsolver_f_solve` takes a `bandsolver_solve_options *` (pivot and singular rule; `NULL` for the defaults) in place of the `pivot` argument. It replaces `bandsolver_f_solve_kernel` and `bandsolver_f_solve_ex`.
+  - `bandsolver_f_newton` takes the residual callback (or `NULL`) after `fill`. It replaces `bandsolver_f_newton_ex`.
+  - `bandsolver_newton_options` no longer has the field `kernel`.
+- **The Fortran `kernel` option is gone (breaking in Fortran):** `band_solve(..., kernel=)`, `newton_options%kernel` and the `KERNEL_*` constants, and the optional argument `fast` of `block_solve`. The reference loops gave the same bits as the default ones and were only slower; they now live in the tests. In Python, `kernel=` is accepted with a `DeprecationWarning` and has no effect.
+- **C++:** the overloads of `solve` became one function with the default `singular = Singular::relative`. Calls compile as before; code must be recompiled.
+- The long solver and integrator routines are split into smaller ones. Results are unchanged, bit for bit, with GCC on Linux and Clang on macOS. In the Fortran core, blocks with n = 1 take about 10–25% longer (up to 15% for n = 2); blocks with n ≥ 5 take the same time.
 
 ## 0.1.3 — 2026-11-10
 
