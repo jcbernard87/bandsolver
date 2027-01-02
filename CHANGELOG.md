@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2027-01-02
 
 ### Fixed
 - **C residual callbacks that return −1** now stop the solve with `CALLBACK_ERROR`, like any other nonzero code. The value was read as "no residual callback", so the failure was ignored.
