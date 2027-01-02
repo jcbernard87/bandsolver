@@ -201,3 +201,26 @@ bandsolver.BACKENDS == ("cpp", "fortran")
 - `solve` releases the GIL during the native solve.
 - `newton` calls `fill` once per iteration while holding the GIL, and each call copies the returned arrays into native storage. A vectorized numpy `fill` keeps that overhead small compared with the O(nj·n³) solve for moderate `n`.
 - For the tightest loops, write `fill` in C++ or Fortran.
+
+## Cell models (`bandsolver.cell`)
+
+Optional Python modules with what one-dimensional cell models share around their equations. `import bandsolver` does not load them; import the one you need, for example `from bandsolver.cell import driver, protocol`.
+
+| Module | Contents |
+|---|---|
+| `driver` | `Stepper`, `run_protocol(stepper, *, max_steps, result, start) -> ProtocolResult`, `run(stepper, *, program, model, result, max_steps)` (the same, with the restart files of `p.restart_read` and `p.restart_write`), `SolverFailure` |
+| `protocol` | `parse(text, *, key, V_min, V_max, default=None) -> list[Step]` |
+| `restart` | `write(path, program, model, t, mAhg, I, arrays)`, `read(path, program, model, shapes)` |
+| `output` | `choose` (columns by name), `write_table`, `write_profiles`, `ProfileRecorder` |
+| `namelist` | `parse(text) -> {group: {name: value}}`, `typed`, `settings(data, groups, types, extra)` |
+| `mesh` | `make_mesh(p) -> Mesh`, a separator and a cathode of uniform control volumes |
+
+**A model** subclasses `driver.Stepper`. It must provide the settings `p`, `mass` and `i_scale`, and the methods `steps`, `current`, `initial_state`, `newton_step`, `voltage`, `row` and `finite` (with `restart_arrays` and `restart_state` if it uses restart files). `newton_step(state, h, I)` takes one backward-Euler step and raises `SolverFailure` when it cannot; the driver then halves the step. The other methods have defaults, described in the class.
+
+**A protocol** is a text such as `cc C=1 Vmin=2.5; rest t=600; cc C=-1 Vmax=4.2; cv V=4.2 Imin=0.05`. Steps are separated by `;`, and positive currents discharge.
+
+| Step | Settings | Ends at |
+|---|---|---|
+| `cc` | `C=` or `I=` (the model's choice, `key`); optional `t`, `Vmin`, `Vmax` | `Vmin` on discharge, `Vmax` on charge, or after `t` seconds |
+| `cv` | `V=`, and `t`, `Imin` or both | \|I\| ≤ `Imin`, or after `t` seconds |
+| `rest` | `t` | after `t` seconds |
