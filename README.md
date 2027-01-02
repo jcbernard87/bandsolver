@@ -12,7 +12,7 @@ A standalone implementation of John Newman's **BAND** algorithm for coupled, non
 | C++ core | C++17 | `<bandsolver/band.hpp>`, `<bandsolver/newton.hpp>` |
 | Python | numpy | `bandsolver.solve`, `bandsolver.newton`, `backend="cpp"` or `"fortran"` |
 
-The library contains no battery or electrochemistry model. You write the residual and Jacobian for your own equations; the library assembles the block system, solves it, and iterates with Newton's method.
+The library contains no battery or electrochemistry model. (`bandsolver.cell`, an optional part of the Python package, has the protocol driver and file formats that such models share, but no equations.) You write the residual and Jacobian for your own equations; the library assembles the block system, solves it, and iterates with Newton's method.
 
 ## What it solves
 
