@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2027-01-02
 
 ### Added
 - **`bandsolver.cell` (Python, optional):** what one-dimensional cell models share around their equations: a driver for protocols of constant-current, constant-voltage and rest steps with fixed or adaptive time steps, the protocol and input-file readers, restart files, output columns and profiles, and a separator + cathode mesh. `import bandsolver` does not load it. See [docs/api.md](docs/api.md#cell-models-bandsolvercell).
