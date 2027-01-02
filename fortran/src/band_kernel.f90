@@ -30,24 +30,18 @@ module bandsolver_kernel
     integer, parameter, public :: SINGULAR_RELATIVE = 0
     integer, parameter, public :: SINGULAR_EXACT = 1
 
-    !> Loop organisation of the partial-pivot path. Both give bit-identical results (every
-    !> matrix entry accumulates over the same index in the same order); FAST runs the inner
-    !> loops down columns (contiguous in Fortran), REFERENCE keeps the archival row-wise loops.
-    !> The legacy pivot mode always uses the reference loops.
-    integer, parameter, public :: KERNEL_FAST = 0
-    integer, parameter, public :: KERNEL_REFERENCE = 1
-    !> Below this block size the column loops are too short to pay for themselves, so the
-    !> fast kernel uses the reference loop order there (results are identical either way).
-    integer, parameter :: FAST_MIN_N = 4
+    !> Partial pivoting eliminates whole columns at once from this block size on. Smaller blocks
+    !> are faster with scalar loops; the results are identical.
+    integer, parameter :: COLUMNS_MIN_N = 4
 
-    public :: band_solve, block_solve
+    public :: band_solve, block_solve, gemm_add, gemv_add, gemv_sub
 
 contains
 
     !> Solve the Appendix C block system. Inputs are not modified.
     !> status: BAND_OK, BAND_SINGULAR (fail_node set), BAND_NON_FINITE, BAND_INVALID_ARGUMENT.
     !> min_rel_pivot: smallest |pivot| / max|block entry| over all node factorizations.
-    subroutine band_solve(n, nj, A, B, D, G, dc, status, X, Y, pivot, fail_node, min_rel_pivot, kernel, singular)
+    subroutine band_solve(n, nj, A, B, D, G, dc, status, X, Y, pivot, fail_node, min_rel_pivot, singular)
         integer, intent(in) :: n, nj
         real(dp), intent(in) :: A(n,n,nj), B(n,n,nj), D(n,n,nj), G(n,nj)
         real(dp), intent(out) :: dc(n,nj)
@@ -56,25 +50,21 @@ contains
         integer, intent(in), optional :: pivot
         integer, intent(out), optional :: fail_node
         real(dp), intent(out), optional :: min_rel_pivot
-        integer, intent(in), optional :: kernel
         integer, intent(in), optional :: singular
 
         real(dp), allocatable :: E(:,:,:), R(:,:)
         real(dp) :: Xp(n,n), Yw(n,n), Am(n,n), Bm(n,n), Gm(n), rel
-        integer :: piv, j, i, k, l, m, np1, kern, sing
-        logical :: fast, exact
+        integer :: piv, j, np1, sing
+        logical :: exact
 
         if (present(fail_node)) fail_node = 0
         if (present(min_rel_pivot)) min_rel_pivot = huge(1.0_dp)
         piv = PIVOT_PARTIAL
         if (present(pivot)) piv = pivot
-        kern = KERNEL_FAST
-        if (present(kernel)) kern = kernel
         sing = SINGULAR_RELATIVE
         if (present(singular)) sing = singular
         ! Validate before touching dc: with invalid sizes its extent is not trustworthy.
         if (n < 1 .or. nj < 3 .or. (piv /= PIVOT_PARTIAL .and. piv /= PIVOT_LEGACY) &
-            .or. (kern /= KERNEL_FAST .and. kern /= KERNEL_REFERENCE) &
             .or. (sing /= SINGULAR_RELATIVE .and. sing /= SINGULAR_EXACT)) then
             status = BAND_INVALID_ARGUMENT
             return
@@ -90,7 +80,6 @@ contains
         end if
 
         np1 = n + 1
-        fast = kern == KERNEL_FAST .and. piv == PIVOT_PARTIAL .and. n >= FAST_MIN_N
         exact = sing == SINGULAR_EXACT
         allocate(E(n,np1,nj), R(n,2*n+1))
 
@@ -99,7 +88,7 @@ contains
         R(:,1:n) = D(:,:,1)
         R(:,n+1:2*n) = Xp
         R(:,2*n+1) = G(:,1)
-        call block_solve(n, 2*n+1, Bm, R, piv, status, rel, fast, exact)
+        call block_solve(n, 2*n+1, Bm, R, piv, status, rel, exact)
         if (.not. node_ok(1)) return
         E(:,np1,1) = R(:,2*n+1)
         E(:,1:n,1) = -R(:,1:n)
@@ -110,86 +99,18 @@ contains
             Bm = B(:,:,j)
             Gm = G(:,j)
             R(:,1:n) = D(:,:,j)
-            if (j == 2) then
-                ! Fold node 1's second-neighbour term into the upper block: D_2 += A_2 X'
-                if (fast) then
-                    do k = 1, n
-                        do l = 1, n
-                            R(:,k) = R(:,k) + Am(:,l)*Xp(l,k)
-                        end do
-                    end do
-                else
-                    do i = 1, n
-                        do k = 1, n
-                            do l = 1, n
-                                R(i,k) = R(i,k) + Am(i,l)*Xp(l,k)
-                            end do
-                        end do
-                    end do
-                end if
-            end if
+            if (j == 2) call gemm_add(n, Am, Xp, R(:,1:n))      ! node 1's X term: D_2 += A_2 X'
             if (j == nj) then
                 ! Eliminate Y dc_{nj-2} using dc_{nj-2} = E dc_{nj-1} + e (+ X' dc_3 if nj-2 = 1).
-                if (fast) then
-                    do l = 1, n
-                        Gm = Gm - Yw(:,l)*E(l,np1,j-2)
-                    end do
-                    do l = 1, n
-                        do m = 1, n
-                            Am(:,l) = Am(:,l) + Yw(:,m)*E(m,l,j-2)
-                        end do
-                    end do
-                else
-                    do i = 1, n
-                        do l = 1, n
-                            Gm(i) = Gm(i) - Yw(i,l)*E(l,np1,j-2)
-                            do m = 1, n
-                                Am(i,l) = Am(i,l) + Yw(i,m)*E(m,l,j-2)
-                            end do
-                        end do
-                    end do
-                end if
-                if (nj == 3) then
-                    ! Not in the archival kernel: node 1's X' dc_3 term lands on dc_nj itself.
-                    if (fast) then
-                        do k = 1, n
-                            do l = 1, n
-                                Bm(:,k) = Bm(:,k) + Yw(:,l)*Xp(l,k)
-                            end do
-                        end do
-                    else
-                        do i = 1, n
-                            do k = 1, n
-                                do l = 1, n
-                                    Bm(i,k) = Bm(i,k) + Yw(i,l)*Xp(l,k)
-                                end do
-                            end do
-                        end do
-                    end if
-                end if
+                call gemv_sub(n, Yw, E(:,np1,j-2), Gm)
+                call gemm_add(n, Yw, E(:,1:n,j-2), Am)
+                ! Not in the archival kernel: node 1's X' dc_3 term lands on dc_nj itself.
+                if (nj == 3) call gemm_add(n, Yw, Xp, Bm)
             end if
-            if (fast) then
-                R(:,np1) = -Gm
-                do l = 1, n
-                    R(:,np1) = R(:,np1) + Am(:,l)*E(l,np1,j-1)
-                end do
-                do k = 1, n
-                    do l = 1, n
-                        Bm(:,k) = Bm(:,k) + Am(:,l)*E(l,k,j-1)
-                    end do
-                end do
-            else
-                do i = 1, n
-                    R(i,np1) = -Gm(i)
-                    do l = 1, n
-                        R(i,np1) = R(i,np1) + Am(i,l)*E(l,np1,j-1)
-                        do k = 1, n
-                            Bm(i,k) = Bm(i,k) + Am(i,l)*E(l,k,j-1)
-                        end do
-                    end do
-                end do
-            end if
-            call block_solve(n, np1, Bm, R(:,1:np1), piv, status, rel, fast, exact)
+            R(:,np1) = -Gm
+            call gemv_add(n, Am, E(:,np1,j-1), R(:,np1))
+            call gemm_add(n, Am, E(:,1:n,j-1), Bm)
+            call block_solve(n, np1, Bm, R(:,1:np1), piv, status, rel, exact)
             if (.not. node_ok(j)) return
             E(:,:,j) = -R(:,1:np1)
         end do
@@ -197,25 +118,10 @@ contains
         ! Back substitution.
         dc(:,nj) = E(:,np1,nj)
         do j = nj - 1, 1, -1
-            if (fast) then
-                dc(:,j) = E(:,np1,j)
-                do l = 1, n
-                    dc(:,j) = dc(:,j) + E(:,l,j)*dc(l,j+1)
-                end do
-            else
-                do k = 1, n
-                    dc(k,j) = E(k,np1,j)
-                    do l = 1, n
-                        dc(k,j) = dc(k,j) + E(k,l,j)*dc(l,j+1)
-                    end do
-                end do
-            end if
+            dc(:,j) = E(:,np1,j)
+            call gemv_add(n, E(:,1:n,j), dc(:,j+1), dc(:,j))
         end do
-        do l = 1, n
-            do k = 1, n
-                dc(k,1) = dc(k,1) + Xp(k,l)*dc(l,3)
-            end do
-        end do
+        call gemv_add(n, Xp, dc(:,3), dc(:,1))
 
         if (.not. all(ieee_is_finite(dc))) then
             status = BAND_NON_FINITE
@@ -238,29 +144,62 @@ contains
 
     end subroutine band_solve
 
+    !> C += A B. Each entry adds its terms in the order l = 1..n, as the archival loops do, so the
+    !> results agree with them bit for bit; the inner operations run down columns.
+    pure subroutine gemm_add(n, A, B, C)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: A(n,n), B(n,n)
+        real(dp), intent(inout) :: C(n,n)
+        integer :: k, l
+        do k = 1, n
+            do l = 1, n
+                C(:,k) = C(:,k) + A(:,l)*B(l,k)
+            end do
+        end do
+    end subroutine gemm_add
+
+    !> y += A x, in the same order.
+    pure subroutine gemv_add(n, A, x, y)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: A(n,n), x(n)
+        real(dp), intent(inout) :: y(n)
+        integer :: l
+        do l = 1, n
+            y = y + A(:,l)*x(l)
+        end do
+    end subroutine gemv_add
+
+    !> y -= A x, in the same order.
+    pure subroutine gemv_sub(n, A, x, y)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: A(n,n), x(n)
+        real(dp), intent(inout) :: y(n)
+        integer :: l
+        do l = 1, n
+            y = y - A(:,l)*x(l)
+        end do
+    end subroutine gemv_sub
+
     !> Solve Bm * S = R in place (R becomes S; Bm is destroyed) for an n x n block
     !> with m right-hand sides. status = BAND_SINGULAR when a chosen pivot satisfies
     !> |pivot| <= n*epsilon*max|Bm| (numerically rank deficient). The archival MATINV has
     !> no such threshold; results are identical whenever the threshold is not triggered.
     !> With exact = .true. only an exactly zero pivot counts (SINGULAR_EXACT).
     !> rel = min |pivot| / max|Bm| (1 for a perfectly scaled diagonal block).
-    subroutine block_solve(n, m, Bm, R, pivot, status, rel, fast, exact)
+    subroutine block_solve(n, m, Bm, R, pivot, status, rel, exact)
         integer, intent(in) :: n, m, pivot
         real(dp), intent(inout) :: Bm(n,n), R(n,m)
         integer, intent(out) :: status
         real(dp), intent(out) :: rel
-        logical, intent(in), optional :: fast, exact
-        logical :: use_fast
+        logical, intent(in), optional :: exact
         real(dp) :: tol
-        use_fast = .false.
-        if (present(fast)) use_fast = fast
         tol = n*epsilon(1.0_dp)
         if (present(exact)) then
             if (exact) tol = 0
         end if
         if (pivot == PIVOT_LEGACY) then
             call solve_legacy(n, m, Bm, R, status, rel, tol)
-        else if (use_fast) then
+        else if (n >= COLUMNS_MIN_N) then
             call solve_partial_columns(n, m, Bm, R, status, rel, tol)
         else
             call solve_partial(n, m, Bm, R, status, rel, tol)

@@ -110,7 +110,7 @@ int main() {
         bandsolver_newton_result fr;
         bandsolver_f_default_options(&fo);
         fo.jacobian_reuse = 1;
-        int st = bandsolver_f_newton_ex(n, nj, c_fill, c_residual, &ctx, cf.data(), &fo, &fr, nullptr, nullptr, nullptr);
+        int st = bandsolver_f_newton(n, nj, c_fill, c_residual, &ctx, cf.data(), &fo, &fr, nullptr, nullptr, nullptr);
         double d = 0;
         for (int i = 0; i < n * nj; ++i) d = std::max(d, std::abs(cc[i] - cf[i]));
         std::printf("reuse: C++ %d it / %d factorizations / %ld residual calls; Fortran %d / %d / %d; max diff %.1e\n",
@@ -122,7 +122,7 @@ int main() {
         fo.jacobian_reuse = 0;
         std::vector<double> cg(n * nj);
         for (int i = 0; i < n * nj; ++i) cg[i] = 0.3 + 0.01 * i;
-        st = bandsolver_f_newton_ex(n, nj, c_fill, c_residual, &ctx, cg.data(), &fo, &fr, nullptr, nullptr, nullptr);
+        st = bandsolver_f_newton(n, nj, c_fill, c_residual, &ctx, cg.data(), &fo, &fr, nullptr, nullptr, nullptr);
         check(st == 0 && fr.factorizations == fr.iterations && fr.residual_evaluations == 0,
               "reuse off: full Newton through newton_ex (residual callback unused)");
     }

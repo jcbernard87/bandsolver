@@ -68,15 +68,15 @@ Converting the blocks into each library's input format is **excluded** from the 
 - **Memory.** Factor storage at n = 30, nj = 2000 is 14.9 MB for BAND, 128.6 MB for LAPACK banded, and 65.5 MB for SuperLU.
 - **Scaling.** Cost is linear in nj (×2.05 per doubling). It grows more slowly than n³ with the block size, ×13.8 from n = 10 to 30, because small blocks are less efficient per flop.
 - **Python overhead.** About 5 µs per call, i.e. ×4.9 on the smallest system (n = 1, nj = 25) but ≤ ×1.2 from nj ≈ 200. The native and Python timings of large systems are within run-to-run noise.
-- **Fortran vs C++.** The Fortran core was originally 1.5–2.2× slower than the C++ core even natively. Its loops kept the archival row-wise order, which runs against Fortran's column-major memory layout. Since 0.1.2 the default **fast kernel** is used; see the next section.
+- **Fortran vs C++.** The Fortran core was originally 1.5–2.2× slower than the C++ core even natively. Its loops kept the archival row-wise order, which runs against Fortran's column-major memory layout. Since 0.1.2 they run down columns; see the next section.
 
-### Fortran kernel option: fast vs reference loops
+### Fortran loop order: column-wise (fast) vs archival (reference)
 
-The option is `kernel="fast"` (default) or `kernel="reference"` (Fortran backend; `KERNEL_FAST` / `KERNEL_REFERENCE` in Fortran and C).
-- **What the fast kernel changes:** it runs the partial-pivot block updates, the Gauss–Jordan elimination and the back substitution column by column, which is contiguous in Fortran.
-- **Accuracy:** each matrix entry still accumulates in the same order, so with gfortran the two kernels give **bit-identical results**, checked by tests. Other compilers may vectorise or fuse the two loop forms differently; with Intel ifx the tests require agreement to rounding (≤ 16 ε relative) instead, and the library is compiled with Intel's precise FP model.
-- **Small blocks:** for blocks smaller than 4×4, the column loops are too short to pay off, so the fast kernel uses the reference loop order there.
-- **Legacy mode:** the legacy pivot mode always uses the reference loops.
+The library uses the fast loops. The reference loops could be chosen with the `kernel` option up to 0.1.3; they are now only in `tests/fortran/test_kernel_reference.f90`, which checks the bit-identity below.
+- **What the fast loops change:** they run the partial-pivot block updates, the Gauss–Jordan elimination and the back substitution column by column, which is contiguous in Fortran.
+- **Accuracy:** each matrix entry still accumulates in the same order, so with gfortran the two loop orders give **bit-identical results**, checked by tests. Other compilers may vectorise or fuse the two loop forms differently; with Intel ifx the tests require agreement to rounding (≤ 16 ε relative) instead, and the library is compiled with Intel's precise FP model.
+- **Small blocks:** for blocks smaller than 4×4, the column loops are too short to pay off, so the library solves those blocks with scalar loops.
+- **Legacy mode:** the legacy pivoting itself always runs in the archival order.
 
 | n | reference / fast (Fortran core, native) | Fortran fast / C++, via C ABI | Fortran fast / C++, core called from Fortran |
 |---|---|---|---|

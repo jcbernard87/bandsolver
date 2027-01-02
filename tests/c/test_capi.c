@@ -69,22 +69,24 @@ int main(void) {
 
     int fail_node = -1; double mrp = 0;
     for (int piv = 0; piv < 2; piv++) {
-        int st = bandsolver_f_solve(n, nj, A, B, D, G, X, Y, piv, dc, &fail_node, &mrp);
+        const bandsolver_solve_options o = {piv, BANDSOLVER_SINGULAR_RELATIVE};
+        int st = bandsolver_f_solve(n, nj, A, B, D, G, X, Y, &o, dc, &fail_node, &mrp);
         double be = backward_error(n, nj, A, B, D, G, X, Y, dc);
         printf("pivot=%d backward error %.2e, min rel pivot %.2e\n", piv, be, mrp);
         check(st == BANDSOLVER_OK && be < 1e-13, "C-ABI solve with X/Y (row-major, nonsymmetric blocks)");
     }
-    int st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, 0, dc, &fail_node, &mrp);
+    int st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, NULL, dc, &fail_node, &mrp);
     check(st == BANDSOLVER_OK && backward_error(n, nj, A, B, D, G, NULL, NULL, dc) < 1e-13, "C-ABI solve with NULL X/Y");
     for (int k = 0; k < n*n; k++) B[5*n*n + k] = 0; for (int k = 0; k < n*n; k++) A[5*n*n + k] = 0;
-    st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, 0, dc, &fail_node, &mrp);
+    st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, NULL, dc, &fail_node, &mrp);
     check(st == BANDSOLVER_SINGULAR && fail_node == 6, "C-ABI singular block reports 1-based node 6");
-    st = bandsolver_f_solve(n, 2, A, B, D, G, NULL, NULL, 0, dc, &fail_node, &mrp);
+    st = bandsolver_f_solve(n, 2, A, B, D, G, NULL, NULL, NULL, dc, &fail_node, &mrp);
     check(st == BANDSOLVER_INVALID_ARGUMENT, "C-ABI rejects nj < 3");
-    st = bandsolver_f_solve_ex(n, nj, A, B, D, G, NULL, NULL, BANDSOLVER_PIVOT_LEGACY, BANDSOLVER_KERNEL_FAST,
-                               BANDSOLVER_SINGULAR_EXACT, dc, &fail_node, &mrp);
+    const bandsolver_solve_options exact = {BANDSOLVER_PIVOT_LEGACY, BANDSOLVER_SINGULAR_EXACT};
+    st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, &exact, dc, &fail_node, &mrp);
     check(st == BANDSOLVER_SINGULAR && fail_node == 6, "C-ABI exact singular rule still reports a zero block");
-    st = bandsolver_f_solve_ex(n, nj, A, B, D, G, NULL, NULL, 0, 0, 3, dc, &fail_node, &mrp);
+    const bandsolver_solve_options unknown = {BANDSOLVER_PIVOT_PARTIAL, 3};
+    st = bandsolver_f_solve(n, nj, A, B, D, G, NULL, NULL, &unknown, dc, &fail_node, &mrp);
     check(st == BANDSOLVER_INVALID_ARGUMENT, "C-ABI rejects an unknown singular rule");
 
     const int m = 51;
@@ -93,7 +95,7 @@ int main(void) {
     bandsolver_newton_options opts; bandsolver_newton_result res;
     bandsolver_f_default_options(&opts);
     check(opts.max_iter == 50 && opts.damping == 1.0 && opts.require_convergence == 1, "default options");
-    st = bandsolver_f_newton(1, m, fill_linear, &ctx, c, &opts, &res, hist_u, hist_s, hist_r);
+    st = bandsolver_f_newton(1, m, fill_linear, NULL, &ctx, c, &opts, &res, hist_u, hist_s, hist_r);
     double err = 0, pi = acos(-1.0);
     for (int j = 0; j < m; j++) err = fmax(err, fabs(c[j] - sin(pi*j/(m - 1.0))));
     printf("newton: status %d iterations %d, residual history %.2e %.2e, error %.2e\n",
@@ -101,16 +103,16 @@ int main(void) {
     check(st == BANDSOLVER_OK && res.converged && res.iterations == 2, "C-ABI Newton converges");
     check(err < 1e-3, "C-ABI Newton solution accurate");
     ctx.fail = 1;
-    st = bandsolver_f_newton(1, m, fill_linear, &ctx, c, &opts, &res, NULL, NULL, NULL);
+    st = bandsolver_f_newton(1, m, fill_linear, NULL, &ctx, c, &opts, &res, NULL, NULL, NULL);
     check(st == BANDSOLVER_CALLBACK_ERROR, "C callback error propagates");
     ctx.fail = 0;
     for (int j = 0; j < m; j++) c[j] = 0;
     opts.jacobian_reuse = 1;
-    st = bandsolver_f_newton_ex(1, m, fill_linear, failing_residual, &ctx, c, &opts, &res, NULL, NULL, NULL);
+    st = bandsolver_f_newton(1, m, fill_linear, failing_residual, &ctx, c, &opts, &res, NULL, NULL, NULL);
     check(st == BANDSOLVER_CALLBACK_ERROR, "a residual callback returning -1 is an error, not a missing callback");
     for (int j = 0; j < m; j++) c[j] = 0;
     opts.pivot = BANDSOLVER_PIVOT_LEGACY;
-    st = bandsolver_f_newton(1, m, fill_linear, &ctx, c, &opts, &res, NULL, NULL, NULL);
+    st = bandsolver_f_newton(1, m, fill_linear, NULL, &ctx, c, &opts, &res, NULL, NULL, NULL);
     check(st == BANDSOLVER_INVALID_ARGUMENT, "C-ABI rejects legacy pivoting with Jacobian reuse");
 
     free(A); free(B); free(D); free(G); free(dc);

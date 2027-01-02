@@ -5,6 +5,8 @@
 #include <limits>
 #include <utility>
 
+#include "blocks.hpp"
+
 namespace bandsolver {
 
 const char* to_string(Status s) noexcept {
@@ -42,12 +44,6 @@ SystemView BlockSystem::view() const noexcept {
 }
 
 namespace {
-
-bool all_finite(const double* p, std::size_t count) {
-    for (std::size_t i = 0; i < count; ++i)
-        if (!std::isfinite(p[i])) return false;
-    return true;
-}
 
 // Solve Bm * S = R in place; Bm is n x n, R is n x m, both row-major. Pivots with
 // |p| <= tol*max|Bm| are reported singular: tol = n*eps (Singular::relative), or 0
@@ -132,11 +128,18 @@ Status solve_legacy(int n, int m, double* Bm, double* R, double& rel, double tol
     return Status::ok;
 }
 
-}  // namespace
-
-SolveInfo solve(const SystemView& s, double* dc, Pivot pivot) {
-    return solve(s, dc, pivot, Singular::relative);
+// C += F E and r += sign F e for the block row [E | e]. One loop for both: a separate sum for r is
+// vectorised differently by some compilers, which changes the last bits where they fuse a*b + c.
+void eliminate(int n, const double* F, const double* E, const double* e, double sign, double* C, double* r) {
+    for (int i = 0; i < n; ++i)
+        for (int l = 0; l < n; ++l) {
+            const double f = F[i * n + l];
+            r[i] += sign * f * e[l];
+            for (int k = 0; k < n; ++k) C[i * n + k] += f * E[l * n + k];
+        }
 }
+
+}  // namespace
 
 SolveInfo solve(const SystemView& s, double* dc, Pivot pivot, Singular singular) {
     SolveInfo info;
@@ -155,119 +158,92 @@ SolveInfo solve(const SystemView& s, double* dc, Pivot pivot, Singular singular)
         return info;
     }
 
-    {
-        const int np1 = n + 1;
-        auto blk = [n](const double* base, int j) { return base + static_cast<std::size_t>(j) * n * n; };
-        // E[j] is n x (n+1): columns 0..n-1 hold E_j, column n holds e_j.
-        std::vector<double> E(static_cast<std::size_t>(nj) * n * np1);
-        auto Ej = [&](int j) { return E.data() + static_cast<std::size_t>(j) * n * np1; };
-        std::vector<double> Xp(nn, 0.0), Yw(nn, 0.0), Am(nn), Bm(nn), Gm(n), R(static_cast<std::size_t>(n) * (2 * n + 1));
-        if (s.X) std::copy(s.X, s.X + nn, Xp.begin());
-        if (s.Y) std::copy(s.Y, s.Y + nn, Yw.begin());
+    // Elimination: dc_j = E_j dc_{j+1} + e_j. E holds the blocks E_j; dc holds e_j until the back
+    // substitution.
+    std::vector<double> E(nb), Xp(nn, 0.0), Yw(nn, 0.0), Am(nn), Bm(nn), Dm(nn), rhs(n);
+    std::vector<double> R(static_cast<std::size_t>(n) * (2 * n + 1));
+    auto block = [nn](const double* base, int j) { return base + nn * j; };
+    auto Ej = [&](int j) { return E.data() + nn * j; };
+    auto ej = [&](int j) { return dc + static_cast<std::size_t>(j) * n; };
+    if (s.X) std::copy(s.X, s.X + nn, Xp.begin());
+    if (s.Y) std::copy(s.Y, s.Y + nn, Yw.begin());
+    const double tol = singular == Singular::exact ? 0.0 : n * std::numeric_limits<double>::epsilon();
+    info.min_rel_pivot = std::numeric_limits<double>::max();
+
+    // Solve Bm S = R for the m columns of R; on failure set info and clear dc.
+    auto block_solve = [&](int m, int node) {
         double rel = 0;
-        const double tol = singular == Singular::exact ? 0.0 : n * std::numeric_limits<double>::epsilon();
-        info.min_rel_pivot = std::numeric_limits<double>::max();
+        const Status st = pivot == Pivot::legacy ? solve_legacy(n, m, Bm.data(), R.data(), rel, tol)
+                                                 : solve_partial(n, m, Bm.data(), R.data(), rel, tol);
+        if (st != Status::ok) {
+            info.status = st;
+            info.fail_node = node;
+            std::fill(dc, dc + nv, 0.0);
+            return false;
+        }
+        info.min_rel_pivot = std::min(info.min_rel_pivot, rel);
+        return true;
+    };
 
-        auto block_solve = [&](int m, int node) {
-            const Status st = pivot == Pivot::legacy ? solve_legacy(n, m, Bm.data(), R.data(), rel, tol)
-                                                     : solve_partial(n, m, Bm.data(), R.data(), rel, tol);
-            if (st != Status::ok) {
-                info.status = st;
-                info.fail_node = node;
-                return false;
-            }
-            info.min_rel_pivot = std::min(info.min_rel_pivot, rel);
-            return true;
-        };
-
-        // Node 0: B_0 [S_D | S_X | s_G] = [D_0 | X | G_0], R is n x (2n+1).
-        {
-            const int m = 2 * n + 1;
-            std::copy(blk(s.B, 0), blk(s.B, 0) + nn, Bm.begin());
-            for (int i = 0; i < n; ++i) {
-                for (int k = 0; k < n; ++k) {
-                    R[i * m + k] = blk(s.D, 0)[i * n + k];
-                    R[i * m + n + k] = Xp[i * n + k];
-                }
-                R[i * m + 2 * n] = s.G[i];
-            }
-            if (!block_solve(m, 0)) {
-                std::fill(dc, dc + nv, 0.0);
-                return info;
-            }
-            double* E0 = Ej(0);
+    // Node 0: B_0 [S_D | S_X | s_G] = [D_0 | X | G_0]; E_0 = -S_D, X' = -S_X, e_0 = s_G.
+    {
+        const int m = 2 * n + 1;
+        std::copy(s.B, s.B + nn, Bm.begin());
+        for (int i = 0; i < n; ++i) {
             for (int k = 0; k < n; ++k) {
-                E0[k * np1 + n] = R[k * m + 2 * n];
-                for (int l = 0; l < n; ++l) {
-                    E0[k * np1 + l] = -R[k * m + l];
-                    Xp[k * n + l] = -R[k * m + n + l];
-                }
+                R[i * m + k] = s.D[i * n + k];
+                R[i * m + n + k] = Xp[i * n + k];
             }
+            R[i * m + 2 * n] = s.G[i];
         }
-
-        for (int j = 1; j < nj; ++j) {
-            const int m = np1;
-            std::copy(blk(s.A, j), blk(s.A, j) + nn, Am.begin());
-            std::copy(blk(s.B, j), blk(s.B, j) + nn, Bm.begin());
-            std::copy(s.G + static_cast<std::size_t>(j) * n, s.G + static_cast<std::size_t>(j) * n + n, Gm.begin());
-            for (int i = 0; i < n; ++i)
-                for (int k = 0; k < n; ++k) R[i * m + k] = blk(s.D, j)[i * n + k];
-            if (j == 1) {  // D_1 += A_1 X'
-                for (int i = 0; i < n; ++i)
-                    for (int k = 0; k < n; ++k)
-                        for (int l = 0; l < n; ++l) R[i * m + k] += Am[i * n + l] * Xp[l * n + k];
-            }
-            if (j == nj - 1) {  // eliminate Y dc_{nj-3}
-                const double* E2 = Ej(j - 2);
-                for (int i = 0; i < n; ++i)
-                    for (int l = 0; l < n; ++l) {
-                        Gm[i] -= Yw[i * n + l] * E2[l * np1 + n];
-                        for (int q = 0; q < n; ++q) Am[i * n + l] += Yw[i * n + q] * E2[q * np1 + l];
-                    }
-                if (nj == 3) {  // node 0's X' dc_2 lands on the last node (absent in the archival kernel)
-                    for (int i = 0; i < n; ++i)
-                        for (int k = 0; k < n; ++k)
-                            for (int l = 0; l < n; ++l) Bm[i * n + k] += Yw[i * n + l] * Xp[l * n + k];
-                }
-            }
-            const double* E1 = Ej(j - 1);
-            for (int i = 0; i < n; ++i) {
-                R[i * m + n] = -Gm[i];
-                for (int l = 0; l < n; ++l) {
-                    R[i * m + n] += Am[i * n + l] * E1[l * np1 + n];
-                    for (int k = 0; k < n; ++k) Bm[i * n + k] += Am[i * n + l] * E1[l * np1 + k];
-                }
-            }
-            if (!block_solve(m, j)) {
-                std::fill(dc, dc + nv, 0.0);
-                return info;
-            }
-            double* Ec = Ej(j);
-            for (int k = 0; k < n; ++k)
-                for (int q = 0; q < np1; ++q) Ec[k * np1 + q] = -R[k * m + q];
-        }
-
-        // Back substitution.
-        for (int k = 0; k < n; ++k) dc[static_cast<std::size_t>(nj - 1) * n + k] = Ej(nj - 1)[k * np1 + n];
-        for (int j = nj - 2; j >= 0; --j) {
-            const double* Ec = Ej(j);
-            double* x = dc + static_cast<std::size_t>(j) * n;
-            const double* xn = x + n;
+        if (!block_solve(m, 0)) return info;
+        for (int i = 0; i < n; ++i) {
             for (int k = 0; k < n; ++k) {
-                x[k] = Ec[k * np1 + n];
-                for (int l = 0; l < n; ++l) x[k] += Ec[k * np1 + l] * xn[l];
+                Ej(0)[i * n + k] = -R[i * m + k];
+                Xp[i * n + k] = -R[i * m + n + k];
             }
+            ej(0)[i] = R[i * m + 2 * n];
         }
-        for (int l = 0; l < n; ++l)
-            for (int k = 0; k < n; ++k) dc[k] += Xp[k * n + l] * dc[2 * n + l];
     }
+
+    for (int j = 1; j < nj; ++j) {
+        std::copy(block(s.A, j), block(s.A, j) + nn, Am.begin());
+        std::copy(block(s.B, j), block(s.B, j) + nn, Bm.begin());
+        std::copy(s.G + static_cast<std::size_t>(j) * n, s.G + static_cast<std::size_t>(j) * n + n, rhs.begin());
+        const double* Dj = block(s.D, j);
+        if (j == 1) {                                                  // D_1 += A_1 X'
+            std::copy(Dj, Dj + nn, Dm.begin());
+            gemm_add(n, Am.data(), Xp.data(), Dm.data());
+            Dj = Dm.data();
+        }
+        if (j == nj - 1) {                                             // eliminate Y dc_{nj-3}
+            eliminate(n, Yw.data(), Ej(j - 2), ej(j - 2), -1, Am.data(), rhs.data());
+            // nj = 3: node 0's X' dc_2 lands on the last node (absent in the archival kernel)
+            if (nj == 3) gemm_add(n, Yw.data(), Xp.data(), Bm.data());
+        }
+        for (double& v : rhs) v = -v;
+        eliminate(n, Am.data(), Ej(j - 1), ej(j - 1), 1, Bm.data(), rhs.data());
+
+        // (B_j + A_j E_{j-1}) [E_j | e_j] = -[D_j | rhs]
+        const int m = n + 1;
+        for (int i = 0; i < n; ++i) {
+            for (int k = 0; k < n; ++k) R[i * m + k] = Dj[i * n + k];
+            R[i * m + n] = rhs[i];
+        }
+        if (!block_solve(m, j)) return info;
+        for (int i = 0; i < n; ++i) {
+            for (int k = 0; k < n; ++k) Ej(j)[i * n + k] = -R[i * m + k];
+            ej(j)[i] = -R[i * m + n];
+        }
+    }
+
+    // Back substitution, then node 0's X' term.
+    for (int j = nj - 2; j >= 0; --j) gemv_add(n, Ej(j), ej(j + 1), ej(j));
+    for (int l = 0; l < n; ++l)
+        for (int i = 0; i < n; ++i) ej(0)[i] += Xp[i * n + l] * ej(2)[l];
 
     info.status = all_finite(dc, nv) ? Status::ok : Status::non_finite;
     return info;
-}
-
-std::vector<double> solve(const BlockSystem& sys, Pivot pivot) {
-    return solve(sys, pivot, Singular::relative);
 }
 
 std::vector<double> solve(const BlockSystem& sys, Pivot pivot, Singular singular) {

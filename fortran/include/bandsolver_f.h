@@ -26,14 +26,19 @@ enum bandsolver_pivot { BANDSOLVER_PIVOT_PARTIAL = 0, BANDSOLVER_PIVOT_LEGACY = 
  * EXACT only for an exactly zero pivot, as in the archival MATINV (added in 0.1.2). */
 enum bandsolver_singular { BANDSOLVER_SINGULAR_RELATIVE = 0, BANDSOLVER_SINGULAR_EXACT = 1 };
 
-/* Fortran loop organisation: FAST (default, column-major loops) and REFERENCE (archival
- * row-wise loops) give bit-identical results; REFERENCE exists for comparison/benchmarks. */
-enum bandsolver_kernel { BANDSOLVER_KERNEL_FAST = 0, BANDSOLVER_KERNEL_REFERENCE = 1 };
+/* Options of bandsolver_f_solve. All zero is the default. */
+typedef struct {
+    int pivot;                 /* enum bandsolver_pivot */
+    int singular;              /* enum bandsolver_singular */
+} bandsolver_solve_options;
 
 /* Fill callback: evaluate Jacobian blocks and G = -F(c) at state c. Output arrays arrive
  * zeroed. Return nonzero to abort with BANDSOLVER_CALLBACK_ERROR. */
 typedef int (*bandsolver_fill_fn)(int n, int nj, const double *c, double *A, double *B,
                                   double *D, double *G, double *X, double *Y, void *ctx);
+
+/* Residual callback: evaluate F(c) ([nj][n]). Return nonzero to abort. */
+typedef int (*bandsolver_residual_fn)(int n, int nj, const double *c, double *F, void *ctx);
 
 typedef struct {
     double rtol;               /* default 1e-10 */
@@ -42,7 +47,6 @@ typedef struct {
     int max_iter;              /* default 50 */
     int pivot;                 /* enum bandsolver_pivot */
     int require_convergence;   /* default 1; 0 with max_iter=1 = archival one-step use */
-    int kernel;                /* enum bandsolver_kernel, default FAST (added in 0.1.2) */
     int jacobian_reuse;        /* modified Newton: 0 (default) or 1; needs partial pivoting (added in 0.1.2) */
     int reuse_max_iter;        /* max uses of one factorization, default 5 */
     double reuse_contraction;  /* refresh when step_k > this * step_{k-1}, default 0.5 */
@@ -63,32 +67,18 @@ typedef struct {
 
 void bandsolver_f_default_options(bandsolver_newton_options *opts);
 
+/* Solve the block system. opts may be NULL for the defaults. */
 int bandsolver_f_solve(int n, int nj, const double *A, const double *B, const double *D,
-                       const double *G, const double *X, const double *Y, int pivot,
-                       double *dc, int *fail_node, double *min_rel_pivot);
+                       const double *G, const double *X, const double *Y,
+                       const bandsolver_solve_options *opts, double *dc, int *fail_node,
+                       double *min_rel_pivot);
 
-/* As bandsolver_f_solve, with an explicit kernel (enum bandsolver_kernel). */
-int bandsolver_f_solve_kernel(int n, int nj, const double *A, const double *B, const double *D,
-                              const double *G, const double *X, const double *Y, int pivot, int kernel,
-                              double *dc, int *fail_node, double *min_rel_pivot);
-
-/* As bandsolver_f_solve_kernel, with the singular-block rule (enum bandsolver_singular). */
-int bandsolver_f_solve_ex(int n, int nj, const double *A, const double *B, const double *D,
-                          const double *G, const double *X, const double *Y, int pivot, int kernel,
-                          int singular, double *dc, int *fail_node, double *min_rel_pivot);
-
-/* As bandsolver_f_newton, plus an optional residual-only callback (may be NULL; see
- * bandsolver_residual_fn below) used by Jacobian-reuse iterations to skip building blocks. */
-int bandsolver_f_newton_ex(int n, int nj, bandsolver_fill_fn fill,
-                           int (*residual)(int n, int nj, const double *c, double *F, void *ctx),
-                           void *ctx, double *c, const bandsolver_newton_options *opts,
-                           bandsolver_newton_result *res, double *update_history, double *step_history,
-                           double *residual_history);
-
-/* c is updated in place. Histories (length >= max_iter) may be NULL. */
-int bandsolver_f_newton(int n, int nj, bandsolver_fill_fn fill, void *ctx, double *c,
-                        const bandsolver_newton_options *opts, bandsolver_newton_result *res,
-                        double *update_history, double *step_history, double *residual_history);
+/* Newton's method; c is updated in place. residual may be NULL: iterations that reuse the
+ * Jacobian then get G from fill. Histories (length >= max_iter) may be NULL. */
+int bandsolver_f_newton(int n, int nj, bandsolver_fill_fn fill, bandsolver_residual_fn residual,
+                        void *ctx, double *c, const bandsolver_newton_options *opts,
+                        bandsolver_newton_result *res, double *update_history, double *step_history,
+                        double *residual_history);
 
 /* ---- Factor once, solve many ---------------------------------------------------------- */
 
@@ -102,9 +92,6 @@ int bandsolver_f_factor_solve(void *handle, const double *G, double *dc);
 void bandsolver_f_factor_free(void *handle);
 
 /* ---- Finite-difference Jacobians (see docs/math.md) ---------------------------------- */
-
-/* Residual callback: evaluate F(c) ([nj][n]). Return nonzero to abort. */
-typedef int (*bandsolver_residual_fn)(int n, int nj, const double *c, double *F, void *ctx);
 
 typedef struct {
     double rel_step;           /* default sqrt(eps) = 1.4901161193847656e-8 */
