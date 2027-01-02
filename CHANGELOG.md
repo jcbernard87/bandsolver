@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- **`bandsolver.cell` (Python, optional):** what one-dimensional cell models share around their equations: a driver for protocols of constant-current, constant-voltage and rest steps with fixed or adaptive time steps, the protocol and input-file readers, restart files, output columns and profiles, and a separator + cathode mesh. `import bandsolver` does not load it. See [docs/api.md](docs/api.md#cell-models-bandsolvercell).
+
 ### Fixed
 - **C residual callbacks that return −1** now stop the solve with `CALLBACK_ERROR`, like any other nonzero code. The value was read as "no residual callback", so the failure was ignored.
 - **`integrate`, adaptive mode:** a singular or non-finite Jacobian at one step size now makes the step smaller instead of ending the run. If the run still has to stop, the message and status say which of the two it was.
